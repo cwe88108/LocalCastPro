@@ -5,20 +5,50 @@
     android:layout_height="match_parent"
     android:background="@color/overlay_dark">
 
-    <!-- 投屏预览小窗 -->
+    <!-- 投屏状态中心卡片（替代原未绑定的空黑框 SurfaceView） -->
     <com.google.android.material.card.MaterialCardView
-        android:layout_width="280dp"
-        android:layout_height="180dp"
+        android:layout_width="240dp"
+        android:layout_height="wrap_content"
         android:layout_gravity="center"
-        app:cardCornerRadius="16dp"
+        app:cardCornerRadius="20dp"
         app:cardElevation="8dp"
-        app:strokeWidth="2dp"
+        app:cardBackgroundColor="#CC1C1B1F"
+        app:strokeWidth="1dp"
         app:strokeColor="@color/md_primary_container">
 
-        <SurfaceView
-            android:id="@+id/sv_preview"
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="match_parent" />
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center"
+            android:padding="24dp">
+
+            <ImageView
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:src="@drawable/ic_send"
+                android:contentDescription="@null"
+                app:tint="@color/md_primary_container" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="屏幕投送进行中"
+                android:textColor="@color/white"
+                android:textSize="15sp"
+                android:fontFamily="sans-serif-medium" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="按返回键可切到后台操作其他应用"
+                android:textColor="#B3FFFFFF"
+                android:textSize="12sp"
+                android:gravity="center" />
+
+        </LinearLayout>
 
     </com.google.android.material.card.MaterialCardView>
 

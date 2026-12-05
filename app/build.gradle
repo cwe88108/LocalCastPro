@@ -14,10 +14,10 @@ android {
 
     defaultConfig {
         applicationId "com.localcast.pro"
-        minSdk 24
+        minSdk 23
         targetSdk 34
-        versionCode 11
-        versionName "1.0.10"
+        versionCode 17
+        versionName "1.0.15"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 

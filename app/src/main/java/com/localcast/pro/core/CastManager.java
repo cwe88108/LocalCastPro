@@ -3,6 +3,8 @@ package com.localcast.pro.core;
 import android.content.Context;
 import android.content.Intent;
 import android.media.projection.MediaProjection;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.view.Surface;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -41,6 +43,7 @@ public class CastManager {
     private final AtomicBoolean reconnecting = new AtomicBoolean(false);
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
     private int reconnectAttempts;
+    private WifiManager.WifiLock lowLatencyWifiLock;
 
     private OnCastStateListener castStateListener;
 
@@ -78,37 +81,70 @@ public class CastManager {
         int screenH = realSize.y;
         localDevice.setScreenWidth(screenW);
         localDevice.setScreenHeight(screenH);
-        localDevice.setTcpPort(ConnectionManager.TCP_PORT);
-        localDevice.setUdpPort(ConnectionManager.TCP_PORT);
+        int configuredPort = readConfiguredTcpPort();
+        localDevice.setTcpPort(configuredPort);
+        localDevice.setUdpPort(configuredPort);
 
         connectionManager = new ConnectionManager();
         connectionManager.init(localDevice);
+        connectionManager.setTcpPort(configuredPort);
 
         Logger.i(TAG, "CastManager initialized: " + localDevice.getDeviceName() +
                 " @ " + localDevice.getIpAddress());
     }
 
+    private void refreshLocalScreenSize() {
+        if (context == null || localDevice == null) return;
+        android.graphics.Point realSize = DisplayUtils.getPhysicalScreenSize(context);
+        if (realSize.x > 0 && realSize.y > 0) {
+            localDevice.setScreenWidth(realSize.x);
+            localDevice.setScreenHeight(realSize.y);
+        }
+    }
+
+    private int readConfiguredTcpPort() {
+        try {
+            String raw = androidx.preference.PreferenceManager
+                    .getDefaultSharedPreferences(context).getString("tcp_port", "8889");
+            int port = Integer.parseInt(raw != null ? raw.trim() : "8889");
+            if (port >= 1024 && port <= 65535) return port;
+        } catch (NumberFormatException ignored) {}
+        return ConnectionManager.TCP_PORT;
+    }
+
     // ==================== 发送端 ====================
 
     public void startAsSender(String targetIp, MediaProjection projection) {
+        startAsSender(targetIp, readConfiguredTcpPort(), projection);
+    }
+
+    public void startAsSender(String targetIp, int targetPort, MediaProjection projection) {
         if (currentMode != CastMode.IDLE) {
             Logger.w(TAG, "Already in mode: " + currentMode);
             return;
         }
         currentMode = CastMode.SENDING;
+        acquireLowLatencyWifiLock();
         pendingProjection = projection;
         senderTargetIp = targetIp;
         senderHasConnected = false;
         reconnectAttempts = 0;
         reconnecting.set(false);
 
-        String fpsPreference = androidx.preference.PreferenceManager
-                .getDefaultSharedPreferences(context).getString("frame_rate", "30");
+        android.content.SharedPreferences prefs =
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(context);
+        String fpsPreference = prefs.getString("frame_rate", "60");
         try {
             connectionManager.setRequestedFps(Integer.parseInt(fpsPreference));
         } catch (NumberFormatException ignored) {
-            connectionManager.setRequestedFps(30);
+            connectionManager.setRequestedFps(60);
         }
+        connectionManager.setRequestedResolution(prefs.getString("resolution", "auto"));
+        connectionManager.setRequestedBitrate(prefs.getString("bitrate", "auto"));
+        int port = (targetPort >= 1024 && targetPort <= 65535) ? targetPort : readConfiguredTcpPort();
+        connectionManager.setTcpPort(port);
+        localDevice.setTcpPort(readConfiguredTcpPort());
+        refreshLocalScreenSize();
 
         Logger.i(TAG, "Starting as sender, connecting to: " + targetIp);
 
@@ -153,8 +189,19 @@ public class CastManager {
                     // A sender must read the receiver's heartbeats as well; the
                     // former implementation only wrote video and could not detect
                     // a half-open receiver connection.
-                    transport.setOnFrameReceivedListener((type, timestamp, flags, data, length) ->
-                            connectionManager.updateHeartbeat());
+                    transport.setOnFrameReceivedListener((type, timestamp, flags, data, length) -> {
+                        if (type == StreamTransport.TYPE_HEARTBEAT) {
+                            connectionManager.handleHeartbeatFrame(timestamp, flags);
+                        } else if (type == StreamTransport.TYPE_CONTROL && data != null && length >= 1
+                                && data[0] == StreamTransport.COMMAND_REQUEST_KEYFRAME) {
+                            connectionManager.updateHeartbeat();
+                            if (senderManager != null) {
+                                senderManager.onRemoteKeyFrameRequested();
+                            }
+                        } else {
+                            connectionManager.updateHeartbeat();
+                        }
+                    });
                     transport.setOnErrorListener(connectionManager::onTransportFailure);
                     transport.startReading();
                 }
@@ -210,6 +257,7 @@ public class CastManager {
                     receiverManager = null;
                 }
                 currentMode = CastMode.IDLE;
+                releaseLowLatencyWifiLock();
                 stopCastService();
                 if (castStateListener != null) {
                     castStateListener.onDisconnected(reason);
@@ -272,7 +320,12 @@ public class CastManager {
         }
         if (currentMode == CastMode.RECEIVING && receiverManager != null) {
             if (!connectionManager.isServerRunning()) {
-                connectionManager.startAsServer();
+                int configuredPort = readConfiguredTcpPort();
+        connectionManager.setTcpPort(configuredPort);
+        localDevice.setTcpPort(configuredPort);
+        localDevice.setUdpPort(configuredPort);
+        refreshLocalScreenSize();
+        connectionManager.startAsServer();
             }
             return;
         }
@@ -293,14 +346,12 @@ public class CastManager {
 
     private void attachReceiverSurface(android.view.Surface surface) {
         if (receiverManager == null) return;
-        receiverManager.setSurface(surface);
-        if (connectionManager.getState() == ConnectionManager.ConnectionState.CONNECTED) {
-            receiverManager.startDecoders();
-        }
+        receiverManager.attachSurfaceAndStartVideo(surface);
     }
 
     private void setupReceiver(android.view.Surface surface) {
         currentMode = CastMode.RECEIVING;
+        acquireLowLatencyWifiLock();
 
         Logger.i(TAG, "Starting as receiver, waiting for sender...");
 
@@ -377,6 +428,11 @@ public class CastManager {
             }
         });
 
+        int configuredPort = readConfiguredTcpPort();
+        connectionManager.setTcpPort(configuredPort);
+        localDevice.setTcpPort(configuredPort);
+        localDevice.setUdpPort(configuredPort);
+        refreshLocalScreenSize();
         connectionManager.startAsServer();
 
         if (castStateListener != null) castStateListener.onModeChanged(CastMode.RECEIVING);
@@ -408,6 +464,7 @@ public class CastManager {
         try { connectionManager.disconnectSilently(); } catch (Exception e) { Logger.e(TAG, "Disconnect error", e); }
 
         currentMode = CastMode.IDLE;
+        releaseLowLatencyWifiLock();
         pendingProjection = null;
         sessionProjection = null;
         senderTargetIp = null;
@@ -426,6 +483,41 @@ public class CastManager {
         // The mode has already been torn down. Starting the service with a
         // delayed STOP action could accidentally stop a newly opened session.
         context.stopService(new Intent(context, CastService.class));
+    }
+
+    /** 投屏期间申请 Wi-Fi 低延迟锁，抑制芯片 PSM 省电休眠导致的 50~300ms 突发抖动。 */
+    @SuppressWarnings("deprecation")
+    private synchronized void acquireLowLatencyWifiLock() {
+        if (context == null) return;
+        try {
+            if (lowLatencyWifiLock == null) {
+                WifiManager wm = (WifiManager) context.getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wm == null) return;
+                int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                lowLatencyWifiLock = wm.createWifiLock(lockMode, "LocalCastPro:LowLatencyWifi");
+                lowLatencyWifiLock.setReferenceCounted(false);
+            }
+            if (!lowLatencyWifiLock.isHeld()) {
+                lowLatencyWifiLock.acquire();
+                Logger.i(TAG, "Low-latency WifiLock acquired");
+            }
+        } catch (Exception e) {
+            Logger.w(TAG, "Failed to acquire low-latency WifiLock: " + e.getMessage());
+        }
+    }
+
+    private synchronized void releaseLowLatencyWifiLock() {
+        try {
+            if (lowLatencyWifiLock != null && lowLatencyWifiLock.isHeld()) {
+                lowLatencyWifiLock.release();
+                Logger.i(TAG, "Low-latency WifiLock released");
+            }
+        } catch (Exception e) {
+            Logger.w(TAG, "Failed to release low-latency WifiLock: " + e.getMessage());
+        }
     }
 
     public void release() {

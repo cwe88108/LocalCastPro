@@ -33,12 +33,17 @@ public class VideoEncoder {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean configured = new AtomicBoolean(false);
+    private final AtomicBoolean released = new AtomicBoolean(false);
 
     private String mimeType;
     private int width;
     private int height;
     private int bitrate;
     private int fps;
+    private boolean forceHardwareCodec = true;
+    private boolean disableBFrames = true;
+    private int iFrameIntervalSec = 1;
+    private byte[] outputCopyBuf = new byte[64 * 1024];
 
     private OnEncodedDataListener dataListener;
     private OnErrorListener errorListener;
@@ -56,13 +61,24 @@ public class VideoEncoder {
      * 配置编码器
      */
     public boolean configure(String mimeType, int width, int height, int bitrate, int fps) {
+        return configure(mimeType, width, height, bitrate, fps, true, true, 1);
+    }
+
+    /**
+     * 配置编码器（支持高级编码设置）
+     */
+    public boolean configure(String mimeType, int width, int height, int bitrate, int fps,
+                             boolean forceHardwareCodec, boolean disableBFrames, int iFrameIntervalSec) {
         this.mimeType = mimeType;
         this.width = width;
         this.height = height;
         this.bitrate = bitrate;
         this.fps = fps;
+        this.forceHardwareCodec = forceHardwareCodec;
+        this.disableBFrames = disableBFrames;
+        this.iFrameIntervalSec = Math.max(1, Math.min(10, iFrameIntervalSec));
 
-        if (tryConfigure(mimeType, width, height, bitrate, fps)) {
+        if (tryConfigureWithFallback(mimeType, width, height, bitrate, fps)) {
             return true;
         }
 
@@ -70,15 +86,69 @@ public class VideoEncoder {
         if (CodecUtils.MIME_HEVC.equals(mimeType)) {
             Logger.w(TAG, "HEVC failed, fallback to AVC");
             this.mimeType = CodecUtils.MIME_AVC;
-            return tryConfigure(CodecUtils.MIME_AVC, width, height, bitrate, fps);
+            return tryConfigureWithFallback(CodecUtils.MIME_AVC, width, height, bitrate, fps);
         }
         return false;
     }
 
-    private boolean tryConfigure(String mime, int w, int h, int br, int fps) {
+    private static final class EncoderAttempt {
+        final String label;
+        final int avcProfile;
+        final boolean setOperatingRate;
+        final boolean setLatencyKey;
+        final boolean setLowLatencyFlag;
+        final boolean capMaxInputFps;
+
+        EncoderAttempt(String label, int avcProfile, boolean setOperatingRate,
+                       boolean setLatencyKey, boolean setLowLatencyFlag, boolean capMaxInputFps) {
+            this.label = label;
+            this.avcProfile = avcProfile;
+            this.setOperatingRate = setOperatingRate;
+            this.setLatencyKey = setLatencyKey;
+            this.setLowLatencyFlag = setLowLatencyFlag;
+            this.capMaxInputFps = capMaxInputFps;
+        }
+    }
+
+    private boolean tryConfigureWithFallback(String mime, int w, int h, int br, int fps) {
+        int baseline = android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
+        // 拆解厂商低延迟参数（部分高通 OMX 编码器仅拒绝 KEY_LOW_LATENCY/Short.MAX_VALUE 而返回 -22），
+        // 确保降级时不连带丢失 Baseline 单 Slice 与输入帧率上限保护
+        EncoderAttempt[] attempts = new EncoderAttempt[] {
+                new EncoderAttempt("baseline-full-lowlat", baseline, true, true, true, true),
+                new EncoderAttempt("baseline-qcom-safe-lowlat", baseline, true, true, false, true),
+                new EncoderAttempt("baseline-standard-capped", baseline, false, false, false, true),
+                new EncoderAttempt("baseline-standard", baseline, false, false, false, false),
+                new EncoderAttempt("auto-qcom-safe-lowlat", 0, true, true, false, true),
+                new EncoderAttempt("auto-standard", 0, false, false, false, false)
+        };
+        for (EncoderAttempt attempt : attempts) {
+            if (tryConfigure(mime, w, h, br, fps, attempt)) {
+                return true;
+            }
+            Logger.w(TAG, "Encoder attempt failed: " + attempt.label);
+        }
+        return false;
+    }
+
+    private boolean tryConfigure(String mime, int w, int h, int br, int fps, EncoderAttempt attempt) {
+        released.set(false);
         try {
+            // 优先使用系统默认最高优先级编码器，避免盲选到低功耗变体；仅在需要时回退显式硬件编码器
             encoder = MediaCodec.createEncoderByType(mime);
-            MediaFormat format = CodecUtils.createVideoEncoderFormat(mime, w, h, br, fps);
+            if (forceHardwareCodec && encoder != null
+                    && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                    && !encoder.getCodecInfo().isHardwareAccelerated()) {
+                String hwName = CodecUtils.findHardwareEncoderName(mime);
+                if (hwName != null) {
+                    encoder.release();
+                    encoder = MediaCodec.createByCodecName(hwName);
+                }
+            }
+            MediaFormat format = CodecUtils.createVideoEncoderFormat(
+                    mime, w, h, br, fps, disableBFrames, iFrameIntervalSec,
+                    attempt.setOperatingRate, attempt.avcProfile, 1,
+                    attempt.setLatencyKey, attempt.setLowLatencyFlag, attempt.capMaxInputFps);
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             inputSurface = encoder.createInputSurface();
             encoder.start();
@@ -102,10 +172,10 @@ public class VideoEncoder {
             }
 
             configured.set(true);
-            Logger.i(TAG, "Encoder configured: " + mime + " " + w + "x" + h + "@" + fps + "fps " + (br/1_000_000) + "Mbps");
+            Logger.i(TAG, "Encoder configured [" + attempt.label + "]: " + mime + " " + w + "x" + h + "@" + fps + "fps " + (br/1_000_000) + "Mbps");
             return true;
         } catch (Exception e) {
-            Logger.e(TAG, "Failed to configure encoder: " + mime, e);
+            Logger.e(TAG, "Failed to configure encoder [" + attempt.label + "]: " + mime, e);
             releaseEncoder();
             configured.set(false);
             return false;
@@ -136,9 +206,18 @@ public class VideoEncoder {
      */
     public void stop() {
         running.set(false);
-        if (encoderThread != null) {
-            encoderThread.quitSafely();
-            encoderThread = null;
+        Handler handler = encoderHandler;
+        HandlerThread thread = encoderThread;
+        encoderHandler = null;
+        encoderThread = null;
+        if (handler != null && thread != null && thread.isAlive()) {
+            handler.post(this::releaseEncoder);
+            thread.quitSafely();
+        } else {
+            if (thread != null) {
+                thread.quitSafely();
+            }
+            releaseEncoder();
         }
     }
 
@@ -147,7 +226,6 @@ public class VideoEncoder {
      */
     public void release() {
         stop();
-        releaseEncoder();
         configured.set(false);
     }
 
@@ -164,10 +242,15 @@ public class VideoEncoder {
     }
 
     public void requestKeyFrame() {
-        if (encoder != null && running.get()) {
-            android.os.Bundle params = new android.os.Bundle();
-            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-            encoder.setParameters(params);
+        MediaCodec codec = this.encoder;
+        if (codec != null && running.get()) {
+            try {
+                android.os.Bundle params = new android.os.Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                codec.setParameters(params);
+            } catch (Exception e) {
+                Logger.w(TAG, "requestKeyFrame failed: " + e.getMessage());
+            }
         }
     }
 
@@ -205,18 +288,27 @@ public class VideoEncoder {
                 boolean isKeyFrame = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0;
                 boolean isConfig = (bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
 
-                // 复制数据
-                byte[] rawData = new byte[bufferInfo.size];
-                outputBuffer.position(bufferInfo.offset);
-                outputBuffer.get(rawData, 0, bufferInfo.size);
+                int size = bufferInfo.size;
+                if (size > 0) {
+                    // 复用输出缓冲，消除高频大数组分配和双次拷贝
+                    if (outputCopyBuf.length < size) {
+                        outputCopyBuf = new byte[Math.max(size, outputCopyBuf.length * 2)];
+                    }
+                    outputBuffer.position(bufferInfo.offset);
+                    outputBuffer.get(outputCopyBuf, 0, size);
 
-                // 转换为Annex B格式（添加起始码）
-                byte[] annexBData = convertToAnnexB(rawData, 0, bufferInfo.size);
-
-                // 回调
-                if (dataListener != null && annexBData.length > 0) {
-                    dataListener.onEncodedData(annexBData, 0, annexBData.length,
-                            bufferInfo.presentationTimeUs, isKeyFrame, isConfig);
+                    if (hasAnnexBStartCode(outputCopyBuf, 0, size)) {
+                        if (dataListener != null) {
+                            dataListener.onEncodedData(outputCopyBuf, 0, size,
+                                    bufferInfo.presentationTimeUs, isKeyFrame, isConfig);
+                        }
+                    } else {
+                        byte[] annexBData = convertToAnnexB(outputCopyBuf, 0, size);
+                        if (dataListener != null && annexBData.length > 0) {
+                            dataListener.onEncodedData(annexBData, 0, annexBData.length,
+                                    bufferInfo.presentationTimeUs, isKeyFrame, isConfig);
+                        }
+                    }
                 }
 
                 encoder.releaseOutputBuffer(outputIndex, false);
@@ -301,28 +393,42 @@ public class VideoEncoder {
      * 检查是否有Annex B起始码
      */
     private boolean hasAnnexBStartCode(byte[] data, int offset) {
-        if (data.length - offset < 4) return false;
-        return data[offset] == 0 && data[offset + 1] == 0 &&
-               data[offset + 2] == 0 && data[offset + 3] == 1;
+        return hasAnnexBStartCode(data, offset, data != null ? data.length - offset : 0);
+    }
+
+    private boolean hasAnnexBStartCode(byte[] data, int offset, int length) {
+        if (data == null || length < 3) return false;
+        if (data[offset] == 0 && data[offset + 1] == 0 && data[offset + 2] == 1) {
+            return true;
+        }
+        return length >= 4 && data[offset] == 0 && data[offset + 1] == 0
+                && data[offset + 2] == 0 && data[offset + 3] == 1;
     }
 
     private void releaseEncoder() {
-        try {
-            if (encoder != null) {
-                encoder.stop();
-                encoder.release();
-                encoder = null;
+        if (!released.compareAndSet(false, true)) return;
+        MediaCodec codec = this.encoder;
+        this.encoder = null;
+        if (codec != null) {
+            try {
+                codec.stop();
+            } catch (Exception e) {
+                Logger.d(TAG, "Ignoring encoder.stop() error during release: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Logger.e(TAG, "Error releasing encoder", e);
+            try {
+                codec.release();
+            } catch (Exception e) {
+                Logger.e(TAG, "Error releasing encoder", e);
+            }
         }
-        try {
-            if (inputSurface != null) {
-                inputSurface.release();
-                inputSurface = null;
+        Surface surface = this.inputSurface;
+        this.inputSurface = null;
+        if (surface != null) {
+            try {
+                surface.release();
+            } catch (Exception e) {
+                Logger.e(TAG, "Error releasing surface", e);
             }
-        } catch (Exception e) {
-            Logger.e(TAG, "Error releasing surface", e);
         }
     }
 }

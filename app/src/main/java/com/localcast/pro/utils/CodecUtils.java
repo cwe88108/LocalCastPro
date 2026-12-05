@@ -170,31 +170,61 @@ public class CodecUtils {
     }
 
     /**
-     * 计算推荐码率（基于分辨率）
+     * 查询首个匹配 MIME 的硬件解码器分辨率与宏块率上限，失败时返回 null。
+     * 返回数组：[maxWidth, maxHeight, maxMacroblocksPerSecond]
+     */
+    public static int[] getHardwareDecoderLimits(String mimeType) {
+        try {
+            MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
+            for (MediaCodecInfo info : codecList.getCodecInfos()) {
+                if (info.isEncoder() || !isHardwareAccelerated(info)) continue;
+                for (String type : info.getSupportedTypes()) {
+                    if (!type.equalsIgnoreCase(mimeType)) continue;
+                    MediaCodecInfo.VideoCapabilities caps =
+                            info.getCapabilitiesForType(type).getVideoCapabilities();
+                    if (caps != null) {
+                        int maxW = caps.getSupportedWidths().getUpper();
+                        int maxH = caps.getSupportedHeights().getUpper();
+                        int mbRate = 0;
+                        try {
+                            // 用参考尺寸反推最大帧率与像素吞吐
+                            int refW = Math.min(maxW, 1920);
+                            int refH = Math.min(maxH, 1080);
+                            double maxFpsAtRef = caps.getSupportedFrameRatesFor(refW, refH).getUpper();
+                            long mbsAtRef = ((refW + 15L) / 16L) * ((refH + 15L) / 16L);
+                            mbRate = (int) Math.min(Integer.MAX_VALUE, Math.round(mbsAtRef * maxFpsAtRef));
+                        } catch (Exception ignored) {}
+                        return new int[]{maxW, maxH, mbRate};
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * 计算推荐码率（基于分辨率与帧率，兼顾投屏文字锐度与无线带宽余量）
      */
     public static int calculateRecommendedBitrate(int width, int height, int fps) {
         int pixels = width * height;
-        // 投屏场景优化：使用较低码率避免TCP拥塞导致心跳超时
         double baseBitrate;
         if (pixels <= 640 * 360) {
-            baseBitrate = 800_000;    // 360p: 0.8Mbps
+            baseBitrate = 1_200_000;   // 360p: 1.2Mbps
         } else if (pixels <= 1280 * 720) {
-            baseBitrate = 2_000_000;  // 720p: 2Mbps
+            baseBitrate = 3_500_000;   // 720p: 3.5Mbps
         } else if (pixels <= 1920 * 1080) {
-            baseBitrate = 4_000_000;  // 1080p: 4Mbps
-        } else if (pixels <= 2560 * 1440) {
-            baseBitrate = 8_000_000;  // 1440p: 8Mbps
+            baseBitrate = 7_500_000;   // 1080p: 7.5Mbps (Baseline 单 Slice 高画质)
+        } else if (pixels <= 2560 * 1600) {
+            baseBitrate = 11_000_000;  // 1440p/2K: 11Mbps
         } else {
-            baseBitrate = 12_000_000; // 4K: 12Mbps
+            baseBitrate = 15_000_000;  // 4K: 15Mbps
         }
 
-        // 根据帧率调整（fpsFactor 对高帧率增加较小）
         double fpsFactor = 1.0 + (fps - 30) / 60.0;
         if (fps <= 30) fpsFactor = 1.0;
         int bitrate = (int) (baseBitrate * fpsFactor);
 
-        // Higher frame rates need a larger but bounded transport budget.
-        int maxBitrate = fps >= 120 ? 24_000_000 : (fps >= 60 ? 16_000_000 : 8_000_000);
+        int maxBitrate = fps >= 120 ? 28_000_000 : (fps >= 60 ? 20_000_000 : 14_000_000);
         return Math.min(bitrate, maxBitrate);
     }
 
@@ -204,6 +234,64 @@ public class CodecUtils {
      */
     public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
                                                        int height, int bitrate, int fps) {
+        return createVideoEncoderFormat(mimeType, width, height, bitrate, fps, true, 1);
+    }
+
+    /**
+     * 创建视频编码MediaFormat配置（支持自定义B帧禁用与I帧间隔）
+     */
+    public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
+                                                       int height, int bitrate, int fps,
+                                                       boolean disableBFrames, int iFrameIntervalSec) {
+        return createVideoEncoderFormat(mimeType, width, height, bitrate, fps,
+                disableBFrames, iFrameIntervalSec, true);
+    }
+
+    /**
+     * 创建视频编码MediaFormat配置（可选低延迟 Profile + KEY_LOW_LATENCY 配置）
+     */
+    public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
+                                                       int height, int bitrate, int fps,
+                                                       boolean disableBFrames, int iFrameIntervalSec,
+                                                       boolean lowLatency) {
+        return createVideoEncoderFormat(mimeType, width, height, bitrate, fps,
+                disableBFrames, iFrameIntervalSec, lowLatency,
+                lowLatency ? MediaCodecInfo.CodecProfileLevel.AVCProfileMain : 0, 1);
+    }
+
+    /**
+     * 创建视频编码MediaFormat配置（向后兼容旧的布尔 Profile 签名）
+     */
+    public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
+                                                       int height, int bitrate, int fps,
+                                                       boolean disableBFrames, int iFrameIntervalSec,
+                                                       boolean lowLatency, boolean forceBaselineProfile) {
+        return createVideoEncoderFormat(mimeType, width, height, bitrate, fps,
+                disableBFrames, iFrameIntervalSec, lowLatency,
+                forceBaselineProfile ? MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline : 0, 1);
+    }
+
+    /**
+     * 创建视频编码MediaFormat配置（精细控制 AVC Profile、编码队列帧延迟、最大输入帧率与实时频点）
+     */
+    public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
+                                                       int height, int bitrate, int fps,
+                                                       boolean disableBFrames, int iFrameIntervalSec,
+                                                       boolean lowLatency, int avcProfile, int encoderLatencyFrames) {
+        return createVideoEncoderFormat(mimeType, width, height, bitrate, fps,
+                disableBFrames, iFrameIntervalSec, lowLatency, avcProfile,
+                encoderLatencyFrames, lowLatency, lowLatency, true);
+    }
+
+    /**
+     * 创建视频编码MediaFormat配置（支持独立控制厂商低延迟开关与 Surface 最大帧率节流）
+     */
+    public static MediaFormat createVideoEncoderFormat(String mimeType, int width,
+                                                       int height, int bitrate, int fps,
+                                                       boolean disableBFrames, int iFrameIntervalSec,
+                                                       boolean setOperatingRate, int avcProfile, int encoderLatencyFrames,
+                                                       boolean setLatencyKey, boolean setLowLatencyFlag,
+                                                       boolean capMaxInputFps) {
         MediaFormat format = MediaFormat.createVideoFormat(mimeType, width, height);
 
         // 使用Surface输入模式（零拷贝）
@@ -216,11 +304,17 @@ public class CodecUtils {
         // 帧率
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
 
-        // I帧间隔 = 1秒（关键低延迟优化）
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+        // Surface 输入源帧率上限：避免 120Hz 高刷屏在协商 60fps 时冲破接收盒子硬件解码宏块率上限
+        if (capMaxInputFps && fps > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (float) fps);
+        }
 
-        // 禁用B帧（关键！消除B帧解码延迟）
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // I帧间隔（限制在 1~10 秒，兼顾低延迟与兼容）
+        int safeIFrameInterval = Math.max(1, Math.min(10, iFrameIntervalSec));
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, safeIFrameInterval);
+
+        // B帧控制（默认禁用以消除解码延迟）
+        if (disableBFrames && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         }
 
@@ -231,7 +325,57 @@ public class CodecUtils {
         // 编码优先级：实时编码
         format.setInteger(MediaFormat.KEY_PRIORITY, 0); // 0=实时
 
+        if (avcProfile > 0 && MIME_AVC.equals(mimeType) && disableBFrames) {
+            format.setInteger(MediaFormat.KEY_PROFILE, avcProfile);
+            format.setInteger(MediaFormat.KEY_LEVEL, selectAvcLevel(width, height, fps));
+        }
+        if (setOperatingRate) {
+            int targetOpRate = setLowLatencyFlag ? Short.MAX_VALUE : Math.max(60, fps * 2);
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, targetOpRate);
+        }
+        if (setLatencyKey && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            format.setInteger(MediaFormat.KEY_LATENCY, Math.max(0, encoderLatencyFrames));
+        }
+        if (setLowLatencyFlag && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        }
+
         return format;
+    }
+
+    /** 根据分辨率与帧率返回满足宏块率要求的最低 AVC Level，防止编码器因 Level 过低拒绝配置。 */
+    public static int selectAvcLevel(int width, int height, int fps) {
+        long mbWidth = (Math.max(16, width) + 15L) / 16L;
+        long mbHeight = (Math.max(16, height) + 15L) / 16L;
+        long frameMbs = mbWidth * mbHeight;
+        long mbRate = frameMbs * Math.max(1, fps);
+        if (frameMbs <= 3600 && mbRate <= 108_000) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel31;
+        }
+        if (frameMbs <= 8192 && mbRate <= 245_760) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel41;
+        }
+        if (frameMbs <= 8704 && mbRate <= 522_240) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+        }
+        if (frameMbs <= 36864 && mbRate <= 983_040) {
+            return MediaCodecInfo.CodecProfileLevel.AVCLevel51;
+        }
+        return MediaCodecInfo.CodecProfileLevel.AVCLevel52;
+    }
+
+    /** 查找首选硬件编码器名称，找不到时返回 null。 */
+    public static String findHardwareEncoderName(String mimeType) {
+        MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
+        for (MediaCodecInfo info : codecList.getCodecInfos()) {
+            if (!info.isEncoder() || !isHardwareAccelerated(info)) continue;
+            for (String type : info.getSupportedTypes()) {
+                if (type.equalsIgnoreCase(mimeType)) {
+                    return info.getName();
+                }
+            }
+        }
+        return null;
     }
 
     /**

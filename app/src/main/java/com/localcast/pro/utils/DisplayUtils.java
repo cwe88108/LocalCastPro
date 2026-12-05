@@ -33,22 +33,45 @@ public final class DisplayUtils {
             return size;
         }
 
-        // API 23+：优先使用 Display.Mode 物理分辨率（4K 电视常见 3840x2160）
+        // 先获取当前逻辑旋转方向的真实显示尺寸（用于判断当前是横屏还是竖屏）
+        Point rotatedSize = new Point();
+        display.getRealSize(rotatedSize);
+
+        // API 23+：优先使用 Display.Mode 物理分辨率（4K 电视常见 3840x2160），
+        // 但 Display.Mode 始终返回出厂固定方向，需要与当前屏幕旋转方向对齐。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             Display.Mode mode = display.getMode();
             if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
-                size.x = mode.getPhysicalWidth();
-                size.y = mode.getPhysicalHeight();
+                int physW = mode.getPhysicalWidth();
+                int physH = mode.getPhysicalHeight();
+                int[] aligned = alignOrientation(physW, physH, rotatedSize.x, rotatedSize.y);
+                size.x = aligned[0];
+                size.y = aligned[1];
                 return size;
             }
         }
 
-        display.getRealSize(size);
+        size.x = rotatedSize.x;
+        size.y = rotatedSize.y;
         if (size.x <= 0 || size.y <= 0) {
             DisplayMetrics dm = app.getResources().getDisplayMetrics();
             size.x = dm.widthPixels;
             size.y = dm.heightPixels;
         }
         return size;
+    }
+
+    /** 将固定方向的物理分辨率与当前显示宽高方向对齐。 */
+    public static int[] alignOrientation(int physicalW, int physicalH,
+                                         int currentW, int currentH) {
+        if (physicalW <= 0 || physicalH <= 0 || currentW <= 0 || currentH <= 0) {
+            return new int[]{physicalW, physicalH};
+        }
+        boolean physicalLandscape = physicalW > physicalH;
+        boolean currentLandscape = currentW > currentH;
+        if (physicalLandscape != currentLandscape) {
+            return new int[]{physicalH, physicalW};
+        }
+        return new int[]{physicalW, physicalH};
     }
 }

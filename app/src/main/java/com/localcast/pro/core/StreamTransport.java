@@ -3,10 +3,12 @@ package com.localcast.pro.core;
 import com.localcast.pro.utils.Logger;
 
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -19,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * └──────────┴──────────────┴──────────┴──────────────┴──────────┘
  *
  * 类型: VIDEO=1, AUDIO=2, HEARTBEAT=3, CONTROL=4
- * 标志: KEYFRAME=0x01, CONFIG=0x02
+ * 标志: KEYFRAME=0x01, CONFIG=0x02, HEARTBEAT_ACK=0x04
  */
 public class StreamTransport {
 
@@ -36,12 +38,28 @@ public class StreamTransport {
     public static final byte FLAG_NONE = 0;
     public static final byte FLAG_KEYFRAME = 0x01;
     public static final byte FLAG_CONFIG = 0x02;
+    public static final byte FLAG_HEARTBEAT_ACK = 0x04;
+
+    // 控制指令类型
+    public static final byte COMMAND_FULLSCREEN_ENTER = 1;
+    public static final byte COMMAND_FULLSCREEN_EXIT = 2;
+    public static final byte COMMAND_VIDEO_RECONFIGURE = 3;
+    public static final byte COMMAND_REQUEST_KEYFRAME = 4;
 
     private Socket socket;
     private DataInputStream inputStream;
-    private DataOutputStream outputStream;
+    private OutputStream outputStream;
     private final Object writeLock = new Object();
+    /** 合并帧头与载荷的单次 syscall 发送缓冲区（受 writeLock 保护，消除每帧 5 次小包发送） */
+    private byte[] sendBuffer = new byte[64 * 1024];
     private final AtomicBoolean running = new AtomicBoolean(false);
+
+    // 异步视频发送队列：防止 TCP 短时抖动阻塞编码线程；阈值设 30 帧避免正常 I 帧突发误丢帧破坏 H.264 参考链
+    private static final int MAX_PENDING_VIDEO_FRAMES = 30;
+    private final Object videoQueueLock = new Object();
+    private final ArrayDeque<PendingVideoFrame> videoSendQueue = new ArrayDeque<>(MAX_PENDING_VIDEO_FRAMES + 1);
+    private Thread videoSendThread;
+    private boolean droppingUntilKeyFrame = false;
 
     // 接收线程
     private Thread readThread;
@@ -49,6 +67,23 @@ public class StreamTransport {
     // 回调
     private OnFrameReceivedListener frameListener;
     private OnErrorListener errorListener;
+
+    private static final class PendingVideoFrame {
+        final long timestamp;
+        final byte flags;
+        final byte[] data;
+        final int length;
+
+        PendingVideoFrame(long timestamp, byte flags, byte[] data, int offset, int length) {
+            this.timestamp = timestamp;
+            this.flags = flags;
+            this.length = length;
+            this.data = new byte[length];
+            if (length > 0 && data != null) {
+                System.arraycopy(data, offset, this.data, 0, length);
+            }
+        }
+    }
 
     public interface OnFrameReceivedListener {
         void onFrameReceived(byte type, long timestamp, byte flags, byte[] data, int length);
@@ -64,7 +99,7 @@ public class StreamTransport {
     public void attach(Socket socket) throws IOException {
         this.socket = socket;
         this.inputStream = new DataInputStream(socket.getInputStream());
-        this.outputStream = new DataOutputStream(socket.getOutputStream());
+        this.outputStream = socket.getOutputStream();
         this.running.set(true);
         Logger.i(TAG, "StreamTransport attached to " + socket.getRemoteSocketAddress());
     }
@@ -86,21 +121,113 @@ public class StreamTransport {
     }
 
     /**
+     * 异步低延迟发送视频帧：永不阻塞 VideoEncoder 输出线程。
+     * 若网络短暂拥塞导致队列超过上限，自动清理旧 P 帧并请求发送端补发关键帧，既杜绝延迟累积又避免花屏。
+     */
+    public boolean sendVideoFrameAsync(long timestamp, byte flags, byte[] data, int offset, int length,
+                                       Runnable onCongestionRequestKeyFrame) {
+        if (!running.get() || outputStream == null || data == null || length <= 0) return false;
+
+        boolean isConfig = (flags & FLAG_CONFIG) != 0;
+        boolean isKeyFrame = (flags & FLAG_KEYFRAME) != 0;
+        boolean needKeyFrame = false;
+
+        synchronized (videoQueueLock) {
+            if (!running.get()) return false;
+            ensureVideoSendThreadLocked();
+
+            if (droppingUntilKeyFrame && !isConfig && !isKeyFrame) {
+                return false;
+            }
+
+            if (isKeyFrame) {
+                droppingUntilKeyFrame = false;
+                // 丢弃队列中待发的旧普通帧，让关键帧立即抢占发送
+                dropPendingNormalFramesLocked();
+            } else if (!isConfig && videoSendQueue.size() >= MAX_PENDING_VIDEO_FRAMES) {
+                dropPendingNormalFramesLocked();
+                droppingUntilKeyFrame = true;
+                needKeyFrame = true;
+            }
+
+            if (!needKeyFrame) {
+                videoSendQueue.offerLast(new PendingVideoFrame(timestamp, flags, data, offset, length));
+                videoQueueLock.notifyAll();
+            }
+        }
+
+        if (needKeyFrame && onCongestionRequestKeyFrame != null) {
+            onCongestionRequestKeyFrame.run();
+        }
+        return !needKeyFrame;
+    }
+
+    private void dropPendingNormalFramesLocked() {
+        Iterator<PendingVideoFrame> it = videoSendQueue.iterator();
+        while (it.hasNext()) {
+            PendingVideoFrame f = it.next();
+            if ((f.flags & FLAG_CONFIG) == 0 && (f.flags & FLAG_KEYFRAME) == 0) {
+                it.remove();
+            }
+        }
+    }
+
+    private void ensureVideoSendThreadLocked() {
+        if (videoSendThread != null && videoSendThread.isAlive()) return;
+        videoSendThread = new Thread(this::videoSendLoop, "VideoSendThread");
+        videoSendThread.setPriority(Thread.MAX_PRIORITY);
+        videoSendThread.start();
+    }
+
+    private void videoSendLoop() {
+        while (running.get()) {
+            PendingVideoFrame frame;
+            synchronized (videoQueueLock) {
+                while (running.get() && videoSendQueue.isEmpty()) {
+                    try {
+                        videoQueueLock.wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                if (!running.get()) break;
+                frame = videoSendQueue.pollFirst();
+            }
+            if (frame != null) {
+                sendFrame(TYPE_VIDEO, frame.timestamp, frame.flags, frame.data, 0, frame.length);
+            }
+        }
+    }
+
+    /**
      * 发送一个帧（线程安全）
      */
     public boolean sendFrame(byte type, long timestamp, byte flags, byte[] data, int length) {
+        return sendFrame(type, timestamp, flags, data, 0, length);
+    }
+
+    /**
+     * 发送一个帧（单次 syscall 合并 14 字节帧头与载荷，消除 Wi-Fi 小包碎片与延迟）
+     */
+    public boolean sendFrame(byte type, long timestamp, byte flags, byte[] data, int offset, int length) {
         if (!running.get() || outputStream == null) return false;
+        int payloadLen = (length > 0 && data != null) ? length : 0;
+        int totalLen = FRAME_HEADER_SIZE + payloadLen;
 
         synchronized (writeLock) {
+            OutputStream out = this.outputStream;
+            if (!running.get() || out == null) return false;
             try {
-                outputStream.writeByte(type);
-                outputStream.writeLong(timestamp);
-                outputStream.writeByte(flags);
-                outputStream.writeInt(length);
-                if (length > 0 && data != null) {
-                    outputStream.write(data, 0, length);
+                if (sendBuffer.length < totalLen) {
+                    sendBuffer = new byte[Math.max(totalLen, sendBuffer.length * 2)];
                 }
-                outputStream.flush();
+                writeHeader(sendBuffer, type, timestamp, flags, payloadLen);
+                if (payloadLen > 0) {
+                    System.arraycopy(data, offset, sendBuffer, FRAME_HEADER_SIZE, payloadLen);
+                }
+                out.write(sendBuffer, 0, totalLen);
+                out.flush();
                 return true;
             } catch (IOException e) {
                 if (running.get()) {
@@ -119,15 +246,22 @@ public class StreamTransport {
      * 安全发送心跳（失败不影响传输层状态）
      */
     public boolean sendHeartbeatSafe() {
+        return sendHeartbeatSafe(System.nanoTime(), FLAG_NONE);
+    }
+
+    /**
+     * 安全发送心跳或心跳回执（用于测量真实 RTT 延迟）
+     */
+    public boolean sendHeartbeatSafe(long timestampNanos, byte flags) {
         if (!running.get() || outputStream == null) return false;
 
         synchronized (writeLock) {
+            OutputStream out = this.outputStream;
+            if (!running.get() || out == null) return false;
             try {
-                outputStream.writeByte(TYPE_HEARTBEAT);
-                outputStream.writeLong(System.nanoTime());
-                outputStream.writeByte(FLAG_NONE);
-                outputStream.writeInt(0);
-                outputStream.flush();
+                writeHeader(sendBuffer, TYPE_HEARTBEAT, timestampNanos, flags, 0);
+                out.write(sendBuffer, 0, FRAME_HEADER_SIZE);
+                out.flush();
                 return true;
             } catch (IOException e) {
                 // 心跳发送失败不关闭传输层，由读取线程检测连接断开
@@ -135,6 +269,23 @@ public class StreamTransport {
                 return false;
             }
         }
+    }
+
+    private static void writeHeader(byte[] buf, byte type, long timestamp, byte flags, int length) {
+        buf[0] = type;
+        buf[1] = (byte) (timestamp >>> 56);
+        buf[2] = (byte) (timestamp >>> 48);
+        buf[3] = (byte) (timestamp >>> 40);
+        buf[4] = (byte) (timestamp >>> 32);
+        buf[5] = (byte) (timestamp >>> 24);
+        buf[6] = (byte) (timestamp >>> 16);
+        buf[7] = (byte) (timestamp >>> 8);
+        buf[8] = (byte) timestamp;
+        buf[9] = flags;
+        buf[10] = (byte) (length >>> 24);
+        buf[11] = (byte) (length >>> 16);
+        buf[12] = (byte) (length >>> 8);
+        buf[13] = (byte) length;
     }
 
     /**
@@ -150,11 +301,13 @@ public class StreamTransport {
     private void readLoop() {
         Logger.i(TAG, "Read thread started");
         byte[] headerBuf = new byte[FRAME_HEADER_SIZE];
+        byte[] readBuf = new byte[64 * 1024];
+        final DataInputStream in = this.inputStream;
 
-        while (running.get()) {
+        while (running.get() && in != null) {
             try {
                 // 读取帧头（14字节）
-                readFully(inputStream, headerBuf, 0, FRAME_HEADER_SIZE);
+                readFully(in, headerBuf, 0, FRAME_HEADER_SIZE);
 
                 ByteBuffer header = ByteBuffer.wrap(headerBuf);
                 byte type = header.get();
@@ -165,12 +318,18 @@ public class StreamTransport {
                 // 合理性检查
                 if (length < 0 || length > 10 * 1024 * 1024) {
                     Logger.e(TAG, "Invalid frame length: " + length + ", closing");
+                    if (running.getAndSet(false) && errorListener != null) {
+                        errorListener.onError("无效帧长度: " + length);
+                    }
                     break;
                 }
 
                 if (type == TYPE_HEARTBEAT) {
                     if (length != 0) {
                         Logger.e(TAG, "Invalid heartbeat length: " + length);
+                        if (running.getAndSet(false) && errorListener != null) {
+                            errorListener.onError("心跳帧格式异常");
+                        }
                         break;
                     }
                     // 心跳不需要数据
@@ -180,15 +339,17 @@ public class StreamTransport {
                     continue;
                 }
 
-                // 读取帧数据
-                byte[] data = new byte[length];
+                // 复用读缓冲，避免高频大数组分配引发 GC 抖动
+                if (readBuf.length < length) {
+                    readBuf = new byte[Math.max(length, readBuf.length * 2)];
+                }
                 if (length > 0) {
-                    readFully(inputStream, data, 0, length);
+                    readFully(in, readBuf, 0, length);
                 }
 
-                // 回调
+                // 回调（下游消费方必须在回调返回前消费或复制数据）
                 if (frameListener != null) {
-                    frameListener.onFrameReceived(type, timestamp, flags, data, length);
+                    frameListener.onFrameReceived(type, timestamp, flags, readBuf, length);
                 }
 
             } catch (IOException e) {
@@ -210,6 +371,9 @@ public class StreamTransport {
      * 精确读取指定字节数（阻塞直到读完）
      */
     private void readFully(DataInputStream in, byte[] buffer, int offset, int length) throws IOException {
+        if (in == null) {
+            throw new IOException("Stream closed");
+        }
         int remaining = length;
         while (remaining > 0) {
             int read = in.read(buffer, offset, remaining);
@@ -227,6 +391,15 @@ public class StreamTransport {
     public void close() {
         running.set(false);
 
+        synchronized (videoQueueLock) {
+            videoSendQueue.clear();
+            droppingUntilKeyFrame = false;
+            videoQueueLock.notifyAll();
+        }
+        if (videoSendThread != null) {
+            videoSendThread.interrupt();
+            videoSendThread = null;
+        }
         if (readThread != null) {
             readThread.interrupt();
         }

@@ -20,7 +20,6 @@
     <!-- 前台服务权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- 发送广播通知 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -55,13 +54,6 @@
             </intent-filter>
         </activity>
 
-        <!-- 设备发现界面 -->
-        <activity
-            android:name=".ui.DeviceDiscoveryActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden" />
-
         <!-- 发送端投屏界面 -->
         <activity
             android:name=".ui.SenderActivity"
@@ -89,11 +81,6 @@
             android:name=".service.CastService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
-
-        <!-- 设备发现服务 -->
-        <service
-            android:name=".service.DiscoveryService"
-            android:exported="false" />
 
     </application>
 

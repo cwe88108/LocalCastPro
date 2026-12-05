@@ -147,10 +147,10 @@ public class AudioEncoder {
                 Logger.w(TAG, "RECORD_AUDIO permission is not granted");
                 return false;
             }
-            // 计算缓冲区大小
+            // 计算缓冲区大小（最小稳定双帧缓冲，避免端到端音频滞后）
             int minBufferSize = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-            int bufferSize = Math.max(minBufferSize, PCM_FRAME_BYTES * 4);
+            int bufferSize = Math.max(minBufferSize, PCM_FRAME_BYTES * 2);
 
             // 创建AudioRecord
             boolean useSystemAudio = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -249,6 +249,7 @@ public class AudioEncoder {
                 Logger.i(TAG, "AudioRecord started recording");
             } catch (IllegalStateException e) {
                 Logger.e(TAG, "Failed to start recording: " + e.getMessage(), e);
+                releaseResources();
                 return false;
             }
 
@@ -261,6 +262,7 @@ public class AudioEncoder {
 
         } catch (Exception e) {
             Logger.e(TAG, "Failed to start audio encoder", e);
+            releaseResources();
             if (errorListener != null) {
                 errorListener.onError(e);
             }
@@ -464,17 +466,29 @@ public class AudioEncoder {
     private void releaseResources() {
         try {
             if (audioRecord != null) {
-                audioRecord.stop();
+                try {
+                    if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                        audioRecord.stop();
+                    }
+                } catch (Exception e) {
+                    Logger.e(TAG, "Error stopping AudioRecord", e);
+                }
                 audioRecord.release();
                 audioRecord = null;
             }
+        } catch (Exception e) {
+            Logger.e(TAG, "Error releasing AudioRecord", e);
+            audioRecord = null;
+        }
+        try {
             if (encoder != null) {
                 encoder.stop();
                 encoder.release();
                 encoder = null;
             }
         } catch (Exception e) {
-            Logger.e(TAG, "Error releasing audio resources", e);
+            Logger.e(TAG, "Error releasing AudioEncoder", e);
+            encoder = null;
         }
     }
 

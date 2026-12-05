@@ -1,9 +1,11 @@
 package com.localcast.pro.ui;
 
 import android.os.Bundle;
+import android.os.Build;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.preference.EditTextPreference;
 import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
@@ -81,34 +83,60 @@ public class SettingsActivity extends AppCompatActivity {
             // 音频模式设置
             ListPreference audioModePref = findPreference("audio_mode");
             if (audioModePref != null) {
-                audioModePref.setOnPreferenceChangeListener((preference, newValue) -> {
-                    String mode = (String) newValue;
-                    String summary;
-                    if ("microphone".equals(mode)) {
-                        summary = "仅采集环境声音，不投送设备播放声";
-                    } else {
-                        summary = "投送设备播放声（Android 10+；受播放应用权限限制）";
-                    }
-                    preference.setSummary(summary);
-                    androidx.preference.PreferenceManager.getDefaultSharedPreferences(requireContext())
-                            .edit().putBoolean("audio_mode_user_selected", true).apply();
-                    
-                    Toast.makeText(getContext(),
-                            "音频模式: " + summary,
-                            Toast.LENGTH_LONG).show();
-                    return true;
-                });
-                
-                // 设置初始摘要
-                String currentMode = audioModePref.getValue();
-                if ("microphone".equals(currentMode)) {
-                    audioModePref.setSummary("仅采集环境声音，不投送设备播放声");
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    audioModePref.setValue("microphone");
+                    audioModePref.setSummary("Android 10 以下仅支持麦克风，无法采集设备播放声");
+                    audioModePref.setEnabled(false);
                 } else {
-                    audioModePref.setSummary("投送设备播放声（Android 10+；受播放应用权限限制）");
+                    audioModePref.setOnPreferenceChangeListener((preference, newValue) -> {
+                        String mode = (String) newValue;
+                        String summary;
+                        if ("microphone".equals(mode)) {
+                            summary = "仅采集环境声音，不投送设备播放声";
+                        } else {
+                            summary = "投送设备播放声（Android 10+；受播放应用权限限制）";
+                        }
+                        preference.setSummary(summary);
+                        androidx.preference.PreferenceManager.getDefaultSharedPreferences(requireContext())
+                                .edit().putBoolean("audio_mode_user_selected", true).apply();
+
+                        Toast.makeText(getContext(),
+                                "音频模式: " + summary,
+                                Toast.LENGTH_LONG).show();
+                        return true;
+                    });
+
+                    // 设置初始摘要
+                    String currentMode = audioModePref.getValue();
+                    if ("microphone".equals(currentMode)) {
+                        audioModePref.setSummary("仅采集环境声音，不投送设备播放声");
+                    } else {
+                        audioModePref.setSummary("投送设备播放声（Android 10+；受播放应用权限限制）");
+                    }
                 }
             }
 
-            // 高级设置
+            // 网络与高级设置
+            EditTextPreference tcpPortPref = findPreference("tcp_port");
+            if (tcpPortPref != null) {
+                tcpPortPref.setSummary(getTcpPortSummary(tcpPortPref.getText()));
+                tcpPortPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                    String raw = newValue != null ? newValue.toString().trim() : "";
+                    try {
+                        int port = Integer.parseInt(raw);
+                        if (port < 1024 || port > 65535) {
+                            Toast.makeText(getContext(), "端口范围需在 1024 ~ 65535 之间", Toast.LENGTH_SHORT).show();
+                            return false;
+                        }
+                        preference.setSummary(getTcpPortSummary(String.valueOf(port)));
+                        return true;
+                    } catch (NumberFormatException e) {
+                        Toast.makeText(getContext(), "请输入有效的端口号", Toast.LENGTH_SHORT).show();
+                        return false;
+                    }
+                });
+            }
+
             SwitchPreferenceCompat hwCodecPref = findPreference("force_hardware_codec");
             if (hwCodecPref != null) {
                 hwCodecPref.setOnPreferenceChangeListener((preference, newValue) -> {
@@ -121,11 +149,55 @@ public class SettingsActivity extends AppCompatActivity {
                     return true;
                 });
             }
+
+            SwitchPreferenceCompat disableBFramesPref = findPreference("disable_b_frames");
+            if (disableBFramesPref != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                disableBFramesPref.setEnabled(false);
+                disableBFramesPref.setSummary("仅 Android 10 及以上系统支持配置该选项");
+            }
+
+            EditTextPreference iFramePref = findPreference("i_frame_interval");
+            if (iFramePref != null) {
+                iFramePref.setSummary(getIFrameSummary(iFramePref.getText()));
+                iFramePref.setOnPreferenceChangeListener((preference, newValue) -> {
+                    String raw = newValue != null ? newValue.toString().trim() : "";
+                    try {
+                        int sec = Integer.parseInt(raw);
+                        if (sec < 1 || sec > 10) {
+                            Toast.makeText(getContext(), "I帧间隔范围建议为 1 ~ 10 秒", Toast.LENGTH_SHORT).show();
+                            return false;
+                        }
+                        preference.setSummary(getIFrameSummary(String.valueOf(sec)));
+                        return true;
+                    } catch (NumberFormatException e) {
+                        Toast.makeText(getContext(), "请输入整数秒数（1 ~ 10）", Toast.LENGTH_SHORT).show();
+                        return false;
+                    }
+                });
+            }
+
+            SwitchPreferenceCompat touchPref = findPreference("touch_feedback");
+            if (touchPref != null) {
+                touchPref.setChecked(false);
+                touchPref.setEnabled(false);
+                touchPref.setSummary("触控回传尚未实现，当前仅支持本地观看控制");
+            }
+        }
+
+        private String getTcpPortSummary(String value) {
+            String port = (value == null || value.trim().isEmpty()) ? "8889" : value.trim();
+            return port + "（收发端需一致）";
+        }
+
+        private String getIFrameSummary(String value) {
+            String sec = (value == null || value.trim().isEmpty()) ? "1" : value.trim();
+            return sec + " 秒";
         }
 
         private String getResolutionSummary(String value) {
             switch (value) {
-                case "auto": return "自动（推荐）";
+                case "auto": return "自动（高清匹配，不压扁竖屏）";
+                case "native": return "原生分辨率（按投屏端实际分辨率传输）";
                 case "360p": return "360p - 640x360";
                 case "720p": return "720p - 1280x720";
                 case "1080p": return "1080p - 1920x1080";

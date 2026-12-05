@@ -19,8 +19,12 @@ import androidx.core.content.ContextCompat;
 import androidx.preference.PreferenceManager;
 
 import com.localcast.pro.utils.CodecUtils;
+import com.localcast.pro.utils.DisplayUtils;
 import com.localcast.pro.utils.Logger;
 
+import android.graphics.Point;
+
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -56,6 +60,10 @@ public class SenderManager {
     private volatile boolean userInitiatedStop = false;
     private BroadcastReceiver screenStateReceiver;
     private MediaProjection.Callback projectionCallback;
+    private DisplayManager.DisplayListener displayListener;
+    private final Runnable orientationCheckRunnable = this::checkAndHandleOrientationChange;
+    private int lastSourceWidth;
+    private int lastSourceHeight;
 
     // 性能统计
     private final AtomicLong frameCount = new AtomicLong(0);
@@ -70,7 +78,11 @@ public class SenderManager {
     private int encodeBitrate;
     private int encodeFps;
     private String codecMime;
+    private boolean forceHardwareCodec = true;
+    private boolean disableBFrames = true;
+    private int iFrameIntervalSec = 1;
     private volatile byte[] latestVideoConfig;
+    private volatile long lastKeyFrameRequestMs = 0L;
 
     private OnSenderStateListener stateListener;
 
@@ -122,6 +134,7 @@ public class SenderManager {
             mediaProjection.registerCallback(projectionCallback, new Handler(Looper.getMainLooper()));
 
             registerScreenStateReceiver();
+            registerDisplayListener();
 
             // 获取协商的编码参数
             prepareEncodingParams();
@@ -171,6 +184,7 @@ public class SenderManager {
 
         userInitiatedStop = true;
         unregisterScreenStateReceiver();
+        unregisterDisplayListener();
         Logger.i(TAG, "Stopping casting...");
 
         // 1. 先停止VirtualDisplay（停止向编码器送帧）
@@ -341,13 +355,114 @@ public class SenderManager {
         return mediaProjection.createVirtualDisplay(
                 "LocalCastPro-Display",
                 encodeWidth, encodeHeight,
-                context.getResources().getDisplayMetrics().densityDpi,
+                computeVirtualDisplayDpi(lastSourceWidth, encodeWidth),
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC,
                 inputSurface, null, null);
     }
 
+    private int computeVirtualDisplayDpi(int sourceWidth, int targetWidth) {
+        int baseDpi = context.getResources().getDisplayMetrics().densityDpi;
+        if (sourceWidth <= 0 || targetWidth <= 0) return baseDpi;
+        int scaled = Math.round(baseDpi * ((float) targetWidth / sourceWidth));
+        return Math.max(120, Math.min(640, scaled));
+    }
+
+    private void registerDisplayListener() {
+        if (displayListener != null) return;
+        DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) return;
+        Point initial = DisplayUtils.getPhysicalScreenSize(context);
+        lastSourceWidth = initial.x;
+        lastSourceHeight = initial.y;
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayRemoved(int displayId) {}
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY || senderHandler == null) return;
+                senderHandler.removeCallbacks(orientationCheckRunnable);
+                senderHandler.postDelayed(orientationCheckRunnable, 150);
+            }
+        };
+        dm.registerDisplayListener(displayListener, null);
+    }
+
+    private void unregisterDisplayListener() {
+        if (senderHandler != null) {
+            senderHandler.removeCallbacks(orientationCheckRunnable);
+        }
+        if (displayListener == null) return;
+        DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm != null) {
+            try {
+                dm.unregisterDisplayListener(displayListener);
+            } catch (Exception ignored) {}
+        }
+        displayListener = null;
+    }
+
+    private void checkAndHandleOrientationChange() {
+        if (!running.get() || capturePaused.get() || fullscreenCapture || virtualDisplay == null) {
+            return;
+        }
+        Point real = DisplayUtils.getPhysicalScreenSize(context);
+        if (real.x <= 0 || real.y <= 0) return;
+        boolean sourceWasLandscape = lastSourceWidth > lastSourceHeight;
+        boolean sourceIsLandscape = real.x > real.y;
+        boolean encodeIsLandscape = encodeWidth > encodeHeight;
+        if (sourceWasLandscape == sourceIsLandscape && sourceIsLandscape == encodeIsLandscape) {
+            return;
+        }
+        lastSourceWidth = real.x;
+        lastSourceHeight = real.y;
+
+        DeviceInfo tv = connectionManager.getRemoteDevice();
+        int recvW = tv != null && tv.getScreenWidth() > 0 ? tv.getScreenWidth() : 1920;
+        int recvH = tv != null && tv.getScreenHeight() > 0 ? tv.getScreenHeight() : 1080;
+        int[] targetSize = ConnectionManager.calculateNegotiatedSize(
+                real.x, real.y, recvW, recvH,
+                connectionManager.getRequestedResolution(),
+                connectionManager.getReceiverMaxWidth(),
+                connectionManager.getReceiverMaxHeight(),
+                connectionManager.getReceiverMaxBlocksPerSec(),
+                encodeFps);
+        int newW = CodecUtils.alignToEven(targetSize[0]);
+        int newH = CodecUtils.alignToEven(targetSize[1]);
+        if (newW <= 0 || newH <= 0 || (newW == encodeWidth && newH == encodeHeight)) {
+            return;
+        }
+
+        int newBitrate = ConnectionManager.resolveBitratePreference(
+                connectionManager.getRequestedBitrate(),
+                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps));
+        Logger.i(TAG, "Source orientation changed: " + real.x + "x" + real.y
+                + " -> resizing capture " + encodeWidth + "x" + encodeHeight
+                + " -> " + newW + "x" + newH);
+        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y);
+    }
+
     public void requestKeyFrame() {
         if (videoEncoder != null) videoEncoder.requestKeyFrame();
+    }
+
+    /** 响应接收端或本地拥塞关键帧请求：补发最新 CSD 配置并强制生成 IDR 关键帧，带节流防抖。 */
+    public void onRemoteKeyFrameRequested() {
+        long now = System.currentTimeMillis();
+        if (now - lastKeyFrameRequestMs < 300L) return;
+        lastKeyFrameRequestMs = now;
+        if (!isCaptureActive()) return;
+
+        StreamTransport transport = connectionManager.getStreamTransport();
+        byte[] config = latestVideoConfig;
+        if (transport != null && transport.isRunning() && config != null && config.length > 0) {
+            transport.sendVideoFrameAsync(System.nanoTime(), StreamTransport.FLAG_CONFIG,
+                    config, 0, config.length, null);
+        }
+        VideoEncoder currentEncoder = this.videoEncoder;
+        if (currentEncoder != null) {
+            currentEncoder.requestKeyFrame();
+        }
+        Logger.w(TAG, "Keyframe recovery dispatched (CSD + IDR)");
     }
 
     // ==================== 编码参数 ====================
@@ -401,9 +516,20 @@ public class SenderManager {
             notifyError("设备不支持所选帧率，已自动降至 " + supportedFps + " fps");
         }
 
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        forceHardwareCodec = prefs.getBoolean("force_hardware_codec", true);
+        disableBFrames = prefs.getBoolean("disable_b_frames", true);
+        try {
+            iFrameIntervalSec = Integer.parseInt(prefs.getString("i_frame_interval", "1").trim());
+        } catch (NumberFormatException ignored) {
+            iFrameIntervalSec = 1;
+        }
+        iFrameIntervalSec = Math.max(1, Math.min(10, iFrameIntervalSec));
+
         Logger.i(TAG, "Encoding params: " + codecMime + " " +
                 encodeWidth + "x" + encodeHeight + "@" + encodeFps + "fps " +
-                (encodeBitrate / 1_000_000) + "Mbps");
+                (encodeBitrate / 1_000_000) + "Mbps hw=" + forceHardwareCodec +
+                " noB=" + disableBFrames + " iInt=" + iFrameIntervalSec + "s");
     }
 
     /** Return the selectable preset no higher than the live source refresh rate. */
@@ -423,8 +549,10 @@ public class SenderManager {
         videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
         videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
 
-        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps)) {
+        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
+                forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
             notifyError("视频编码器配置失败");
+            connectionManager.onTransportFailure("视频编码器配置失败");
             return;
         }
         videoEncoder.start();
@@ -433,6 +561,7 @@ public class SenderManager {
         Surface inputSurface = videoEncoder.getInputSurface();
         if (inputSurface == null) {
             notifyError("无法获取编码器Surface");
+            connectionManager.onTransportFailure("无法获取编码器Surface");
             return;
         }
 
@@ -455,7 +584,7 @@ public class SenderManager {
                 videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
                 videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
                 if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight,
-                        encodeBitrate, encodeFps)) {
+                        encodeBitrate, encodeFps, forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
                     throw new IllegalStateException("降级后编码器配置失败");
                 }
                 videoEncoder.start();
@@ -501,17 +630,15 @@ public class SenderManager {
         if (isKeyFrame) flags |= StreamTransport.FLAG_KEYFRAME;
         if (isConfig) flags |= StreamTransport.FLAG_CONFIG;
 
-        // 发送帧
-        boolean success = transport.sendFrame(StreamTransport.TYPE_VIDEO, pts, flags, data, size);
+        // 异步低延迟发送：编码线程永不阻塞在 TCP write()，网络瞬时拥塞时自动补发 CSD 与关键帧恢复
+        boolean success = transport.sendVideoFrameAsync(
+                pts, flags, data, offset, size,
+                this::onRemoteKeyFrameRequested);
 
         if (success) {
             frameCount.incrementAndGet();
             totalBytesSent.addAndGet(size);
-
-            // 定期更新统计
-            if (frameCount.get() % 60 == 0) {
-                updateStats();
-            }
+            updateStats();
         }
     }
 
@@ -546,7 +673,9 @@ public class SenderManager {
         //              Android 10 以下 → 麦克风（系统音频 API 不可用）
         String modePref = prefs.getString("audio_mode", null);
         AudioEncoder.AudioMode audioMode;
-        if ("microphone".equals(modePref)) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+            audioMode = AudioEncoder.AudioMode.MICROPHONE;
+        } else if ("microphone".equals(modePref)) {
             audioMode = AudioEncoder.AudioMode.MICROPHONE;
         } else if ("system".equals(modePref)) {
             audioMode = AudioEncoder.AudioMode.SYSTEM_AUDIO;
@@ -657,18 +786,25 @@ public class SenderManager {
             return;
         }
 
+        int newBitrate = ConnectionManager.resolveBitratePreference(
+                connectionManager.getRequestedBitrate(),
+                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps));
         Logger.i(TAG, "Recreating capture: " + encodeWidth + "x" + encodeHeight
                 + " -> " + newW + "x" + newH + " fullscreen=" + fullscreenCapture);
+        Point real = DisplayUtils.getPhysicalScreenSize(context);
+        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y);
+    }
 
+    private void reconfigureCaptureSize(int newW, int newH, int newBitrate, int sourceW, int sourceH) {
         if (virtualDisplay == null) {
-            notifyError("全屏切换失败：屏幕采集已结束");
+            notifyError("分辨率切换失败：屏幕采集已结束");
             return;
         }
         try {
             virtualDisplay.setSurface(null);
         } catch (Exception e) {
             Logger.e(TAG, "VirtualDisplay surface detach failed", e);
-            notifyError("全屏切换失败：无法暂停采集");
+            notifyError("分辨率切换失败：无法暂停采集");
             return;
         }
         if (videoEncoder != null) {
@@ -678,13 +814,32 @@ public class SenderManager {
 
         encodeWidth = newW;
         encodeHeight = newH;
-        encodeBitrate = CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps);
+        encodeBitrate = newBitrate;
+        if (sourceW > 0 && sourceH > 0) {
+            connectionManager.setSenderDimensions(sourceW, sourceH);
+        }
+        connectionManager.setNegotiatedDimensions(encodeWidth, encodeHeight);
+
+        // 先通知接收端重建匹配新分辨率的解码器，再发送新 CSD 与关键帧
+        StreamTransport transport = connectionManager.getStreamTransport();
+        if (transport != null && transport.isRunning()) {
+            ByteBuffer payload = ByteBuffer.allocate(17);
+            payload.put((byte) 3);
+            payload.putInt(encodeWidth);
+            payload.putInt(encodeHeight);
+            payload.putInt(sourceW > 0 ? sourceW : encodeWidth);
+            payload.putInt(sourceH > 0 ? sourceH : encodeHeight);
+            byte[] bytes = payload.array();
+            transport.sendFrame(StreamTransport.TYPE_CONTROL, System.nanoTime(),
+                    StreamTransport.FLAG_NONE, bytes, bytes.length);
+        }
 
         videoEncoder = new VideoEncoder();
         videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
         videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
-        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps)) {
-            notifyError("全屏切换时编码器配置失败");
+        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
+                forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
+            notifyError("切换分辨率时编码器配置失败");
             return;
         }
         videoEncoder.start();
@@ -696,14 +851,14 @@ public class SenderManager {
         }
         try {
             virtualDisplay.resize(encodeWidth, encodeHeight,
-                    context.getResources().getDisplayMetrics().densityDpi);
+                    computeVirtualDisplayDpi(sourceW > 0 ? sourceW : encodeWidth, encodeWidth));
             virtualDisplay.setSurface(inputSurface);
             latestVideoConfig = null;
             videoEncoder.requestKeyFrame();
             Logger.i(TAG, "VirtualDisplay resized: " + encodeWidth + "x" + encodeHeight);
         } catch (Exception e) {
             Logger.e(TAG, "VirtualDisplay resize failed", e);
-            notifyError("全屏切换失败: " + e.getMessage());
+            notifyError("切换分辨率失败: " + e.getMessage());
         }
     }
 
@@ -728,10 +883,8 @@ public class SenderManager {
             return;
         }
 
-        byte[] audioData = new byte[size];
-        System.arraycopy(data, offset, audioData, 0, size);
-
-        boolean success = transport.sendFrame(StreamTransport.TYPE_AUDIO, pts, StreamTransport.FLAG_NONE, audioData, size);
+        boolean success = transport.sendFrame(
+                StreamTransport.TYPE_AUDIO, pts, StreamTransport.FLAG_NONE, data, offset, size);
         
         if (!success) {
             Logger.w(TAG, "⚠️ Failed to send audio frame: size=" + size + ", pts=" + pts);
@@ -755,17 +908,20 @@ public class SenderManager {
             long bytes = totalBytesSent.get();
 
             currentFps = Math.min((int) (frames * 1000.0 / elapsed), encodeFps);
+            // bytes * 8 / elapsed(ms) 单位本身就是 kbps
             currentBitrate = (int) (bytes * 8.0 / elapsed);
 
             frameCount.set(0);
             totalBytesSent.set(0);
             lastStatsTime = now;
 
+            long latencyMs = connectionManager.getEstimatedLatencyMs();
             if (stateListener != null) {
-                stateListener.onStatsUpdated(currentFps, currentBitrate / 1000, 0);
+                stateListener.onStatsUpdated(currentFps, currentBitrate, latencyMs);
             }
 
-            Logger.d(TAG, "Stats: " + currentFps + " fps, " + (currentBitrate / 1000) + " kbps");
+            Logger.d(TAG, "Stats: " + currentFps + " fps, " + currentBitrate
+                    + " kbps, latency=" + latencyMs + "ms");
         }
     }
 

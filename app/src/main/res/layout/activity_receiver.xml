@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/layout_receiver_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/black">
+    android:background="@color/black"
+    android:clipChildren="true"
+    android:clipToPadding="true"
+    android:keepScreenOn="true">
 
-    <!-- 视频渲染区：使用TextureView支持精确缩放 -->
-    <TextureView
+    <!-- 视频渲染区：SurfaceView 直通 HWC 硬件视频层，零 GPU 纹理合成延迟 -->
+    <SurfaceView
         android:id="@+id/tv_display"
         android:layout_width="match_parent"
         android:layout_height="match_parent"

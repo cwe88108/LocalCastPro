@@ -2,7 +2,8 @@
 <resources>
     <!-- 分辨率选项 -->
     <string-array name="resolution_entries">
-        <item>自动（推荐）</item>
+        <item>自动（高清匹配）</item>
+        <item>原生分辨率（投屏端实际分辨率）</item>
         <item>360p</item>
         <item>720p</item>
         <item>1080p</item>
@@ -11,6 +12,7 @@
     </string-array>
     <string-array name="resolution_values">
         <item>auto</item>
+        <item>native</item>
         <item>360p</item>
         <item>720p</item>
         <item>1080p</item>

@@ -65,6 +65,7 @@ public class MainActivity extends AppCompatActivity {
     // AndroidX 现代权限请求 API
     private ActivityResultLauncher<Intent> screenCaptureLauncher;
     private String pendingTargetIp;
+    private int pendingTargetPort = ConnectionManager.TCP_PORT;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -135,7 +136,9 @@ public class MainActivity extends AppCompatActivity {
             app.setCastManager(castManager);
         }
         castManager.setOnCastStateListener(new CastManager.OnCastStateListener() {
-            @Override public void onModeChanged(CastManager.CastMode m) { refreshStatusBar(); }
+            @Override public void onModeChanged(CastManager.CastMode m) {
+                runOnUiThread(() -> refreshStatusBar());
+            }
             @Override public void onConnected(DeviceInfo d) {
                 runOnUiThread(() -> { toast("已连接 " + d.getDeviceName()); refreshStatusBar(); });
             }
@@ -162,7 +165,14 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> { upsertDevice(d); refreshEmptyView(); });
             }
             @Override public void onDeviceLost(DeviceInfo d) {
-                runOnUiThread(() -> { devices.remove(d); adapter.notifyDataSetChanged(); refreshEmptyView(); });
+                runOnUiThread(() -> {
+                    int idx = devices.indexOf(d);
+                    if (idx >= 0) {
+                        devices.remove(idx);
+                        adapter.notifyItemRemoved(idx);
+                    }
+                    refreshEmptyView();
+                });
             }
             @Override public void onDeviceUpdated(DeviceInfo d) {
                 runOnUiThread(() -> { upsertDevice(d); refreshEmptyView(); });
@@ -173,6 +183,10 @@ public class MainActivity extends AppCompatActivity {
         // listener is actually active. ReceiverActivity owns that advertisement.
         deviceManager.startDiscovery();
 
+        refreshNetworkBanner();
+    }
+
+    private void refreshNetworkBanner() {
         tvLocalIp.setText(NetworkUtils.getLocalIpAddress());
         String ssid = NetworkUtils.getWifiSSID(this);
         tvWifiInfo.setText(ssid != null ? ssid : "未连接WiFi");
@@ -191,13 +205,16 @@ public class MainActivity extends AppCompatActivity {
             // 如果需要音频权限，先显示解释对话框
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
+                String audioHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? "• Android 10+ 默认采集设备内部播放声（受部分应用权限限制）\n"
+                        + "• 可在设置中切换为麦克风采集环境声音\n\n"
+                        : "• Android 10 以下将使用麦克风采集环境声音\n"
+                        + "• 建议在安静环境中使用\n\n";
                 new androidx.appcompat.app.AlertDialog.Builder(this)
                     .setTitle("需要录音权限")
                     .setMessage("为了在投屏时传输音频，应用需要录音权限。\n\n" +
                             "音频模式说明：\n" +
-                            "• 默认使用麦克风模式\n" +
-                            "• 会捕获周围环境的声音\n" +
-                            "• 建议在安静环境中使用\n\n" +
+                            audioHint +
                             "如不需要音频，可在设置中关闭。")
                     .setPositiveButton("授予权限", (dialog, which) -> {
                         ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 100);
@@ -225,6 +242,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshNetworkBanner();
         if (castManager != null) refreshStatusBar();
     }
 
@@ -244,6 +262,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void connectToDevice(DeviceInfo device) {
         pendingTargetIp = device.getIpAddress();
+        pendingTargetPort = device.getTcpPort() > 0 ? device.getTcpPort() : ConnectionManager.TCP_PORT;
         // Request the display mode before projection consent so MediaProjection
         // captures a high-refresh source when the device permits it.
         FrameRateUtils.applyCastingRefreshRate(this);
@@ -266,7 +285,7 @@ public class MainActivity extends AppCompatActivity {
                         stopCastService();
                         return;
                     }
-                    castManager.startAsSender(pendingTargetIp, projection);
+                    castManager.startAsSender(pendingTargetIp, pendingTargetPort, projection);
                     startActivity(new Intent(MainActivity.this, SenderActivity.class));
                 });
             }
@@ -330,11 +349,11 @@ public class MainActivity extends AppCompatActivity {
                 .setMessage("请先在目标设备上打开App并点击【接收投屏】")
                 .setView(et)
                 .setPositiveButton("连接", (d, w) -> {
-                    String ip = et.getText().toString().trim();
+                    String ip = et.getText() != null ? et.getText().toString().trim() : "";
                     if (NetworkUtils.isValidIp(ip)) {
                         DeviceInfo di = new DeviceInfo();
                         di.setIpAddress(ip); di.setDeviceName("手动-" + ip);
-                        di.setTcpPort(ConnectionManager.TCP_PORT);
+                        di.setTcpPort(castManager.getLocalDevice().getTcpPort());
                         connectToDevice(di);
                     } else { toast("无效的IP地址"); }
                 })
@@ -396,12 +415,14 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
             if (!audioGranted) {
+                String deniedHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? "• 未授予权限将无法传输音频（含部分系统音频与麦克风）\n"
+                        : "• Android 10 以下通过麦克风捕获音频\n";
                 new androidx.appcompat.app.AlertDialog.Builder(this)
                     .setTitle("权限被拒绝")
                     .setMessage("未授予录音权限，投屏将不包含音频。\n\n" +
                             "说明：\n" +
-                            "• 本应用使用麦克风模式捕获音频\n" +
-                            "• 会录制环境声音，而非系统内部音频\n" +
+                            deniedHint +
                             "• 如需启用，请前往设置手动授权\n\n" +
                             "如不需要音频，可在设置中关闭。")
                     .setPositiveButton("去设置", (dialog, which) -> {

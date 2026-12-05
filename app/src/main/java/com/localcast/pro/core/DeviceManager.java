@@ -3,6 +3,7 @@ package com.localcast.pro.core;
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -17,9 +18,12 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -56,6 +60,11 @@ public class DeviceManager {
     private NsdManager nsdManager;
     private NsdManager.RegistrationListener registrationListener;
     private NsdManager.DiscoveryListener discoveryListener;
+    private WifiManager.MulticastLock multicastLock;
+
+    // NsdManager 要求串行 resolveService，并发调用会报 FAILURE_ALREADY_ACTIVE
+    private final Queue<NsdServiceInfo> resolveQueue = new LinkedList<>();
+    private boolean resolving = false;
 
     // 广播
     private DatagramSocket broadcastSocket;
@@ -103,16 +112,15 @@ public class DeviceManager {
             return;
         }
 
+        int tcpPort = localDevice.getTcpPort() > 0 ? localDevice.getTcpPort() : ConnectionManager.TCP_PORT;
         NsdServiceInfo serviceInfo = new NsdServiceInfo();
         serviceInfo.setServiceName(SERVICE_NAME_PREFIX + localDevice.getDeviceId());
         serviceInfo.setServiceType(SERVICE_TYPE);
-        serviceInfo.setPort(ConnectionManager.TCP_PORT);
+        serviceInfo.setPort(tcpPort);
 
         // 设置设备信息为TXT记录
         try {
             JSONObject json = localDevice.toJson();
-            Map<String, String> txtMap = new java.util.HashMap<>();
-            txtMap.put("info", json.toString());
             serviceInfo.setAttribute("info", json.toString());
         } catch (Exception e) {
             Logger.e(TAG, "Failed to set service attributes", e);
@@ -160,6 +168,7 @@ public class DeviceManager {
      * 开始发现设备（mDNS + UDP广播双通道）
      */
     public void startDiscovery() {
+        acquireMulticastLock();
         startNsdDiscovery();
         startBroadcastDiscovery();
         Logger.i(TAG, "Device discovery started (mDNS + UDP broadcast)");
@@ -171,7 +180,37 @@ public class DeviceManager {
     public void stopDiscovery() {
         stopNsdDiscovery();
         stopBroadcastDiscovery();
+        releaseMulticastLock();
         Logger.i(TAG, "Device discovery stopped");
+    }
+
+    private void acquireMulticastLock() {
+        if (context == null) return;
+        try {
+            if (multicastLock == null) {
+                WifiManager wifi = (WifiManager) context.getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wifi != null) {
+                    multicastLock = wifi.createMulticastLock("LocalCastPro:Discovery");
+                    multicastLock.setReferenceCounted(false);
+                }
+            }
+            if (multicastLock != null && !multicastLock.isHeld()) {
+                multicastLock.acquire();
+            }
+        } catch (Exception e) {
+            Logger.w(TAG, "Failed to acquire MulticastLock: " + e.getMessage());
+        }
+    }
+
+    private void releaseMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Exception e) {
+            Logger.w(TAG, "Failed to release MulticastLock: " + e.getMessage());
+        }
     }
 
     /**
@@ -186,14 +225,15 @@ public class DeviceManager {
         DeviceInfo device = new DeviceInfo();
         device.setIpAddress(ipAddress);
         device.setDeviceName("手动设备-" + ipAddress);
-        device.setTcpPort(ConnectionManager.TCP_PORT);
-        device.setUdpPort(ConnectionManager.TCP_PORT);
+        int port = localDeviceInfo != null && localDeviceInfo.getTcpPort() > 0
+                ? localDeviceInfo.getTcpPort() : ConnectionManager.TCP_PORT;
+        device.setTcpPort(port);
+        device.setUdpPort(port);
         device.updateLastSeen();
 
         addOrUpdateDevice(device);
-
-        // 尝试连接验证设备
-        verifyDevice(device);
+        // 仅做 UDP 发现端口单播探测，不连接 8889 投屏端口，避免打断对方现有投屏会话
+        probeUdpDevice(ipAddress);
     }
 
     /**
@@ -270,18 +310,8 @@ public class DeviceManager {
                         return;
                     }
                 }
-                // 解析服务
-                nsdManager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
-                    @Override
-                    public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
-                        Logger.w(TAG, "mDNS resolve failed: " + errorCode);
-                    }
-
-                    @Override
-                    public void onServiceResolved(NsdServiceInfo serviceInfo) {
-                        handleResolvedService(serviceInfo);
-                    }
-                });
+                // 串行解析服务，避免并发 resolve 失败
+                enqueueResolve(serviceInfo);
             }
 
             @Override
@@ -301,7 +331,50 @@ public class DeviceManager {
         nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
     }
 
+    private synchronized void enqueueResolve(NsdServiceInfo serviceInfo) {
+        resolveQueue.offer(serviceInfo);
+        if (!resolving) {
+            resolveNext();
+        }
+    }
+
+    private synchronized void resolveNext() {
+        if (nsdManager == null) {
+            resolveQueue.clear();
+            resolving = false;
+            return;
+        }
+        NsdServiceInfo next = resolveQueue.poll();
+        if (next == null) {
+            resolving = false;
+            return;
+        }
+        resolving = true;
+        try {
+            nsdManager.resolveService(next, new NsdManager.ResolveListener() {
+                @Override
+                public void onResolveFailed(NsdServiceInfo info, int errorCode) {
+                    Logger.w(TAG, "mDNS resolve failed: " + errorCode);
+                    resolveNext();
+                }
+
+                @Override
+                public void onServiceResolved(NsdServiceInfo info) {
+                    handleResolvedService(info);
+                    resolveNext();
+                }
+            });
+        } catch (Exception e) {
+            Logger.w(TAG, "mDNS resolve exception: " + e.getMessage());
+            resolveNext();
+        }
+    }
+
     private void stopNsdDiscovery() {
+        synchronized (this) {
+            resolveQueue.clear();
+            resolving = false;
+        }
         if (nsdManager != null && discoveryListener != null) {
             try {
                 nsdManager.stopServiceDiscovery(discoveryListener);
@@ -313,19 +386,23 @@ public class DeviceManager {
 
     private void handleResolvedService(NsdServiceInfo serviceInfo) {
         try {
+            InetAddress host = serviceInfo.getHost();
+            if (host == null || host.getHostAddress() == null) {
+                Logger.w(TAG, "Resolved mDNS service has null host");
+                return;
+            }
             DeviceInfo device = new DeviceInfo();
-            device.setIpAddress(serviceInfo.getHost().getHostAddress());
-            device.setTcpPort(serviceInfo.getPort());
-            device.setUdpPort(ConnectionManager.TCP_PORT);
+            device.setIpAddress(host.getHostAddress());
+            int port = serviceInfo.getPort() > 0 ? serviceInfo.getPort() : ConnectionManager.TCP_PORT;
+            device.setTcpPort(port);
+            device.setUdpPort(port);
             device.updateLastSeen();
 
             // 尝试从TXT记录获取设备信息
             String infoJson = null;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP) {
-                Map<String, byte[]> attributes = serviceInfo.getAttributes();
-                if (attributes != null && attributes.containsKey("info")) {
-                    infoJson = new String(attributes.get("info"));
-                }
+            Map<String, byte[]> attributes = serviceInfo.getAttributes();
+            if (attributes != null && attributes.containsKey("info") && attributes.get("info") != null) {
+                infoJson = new String(attributes.get("info"), StandardCharsets.UTF_8);
             }
 
             if (infoJson != null && !infoJson.isEmpty()) {
@@ -361,12 +438,13 @@ public class DeviceManager {
                 // 启动接收线程
                 new Thread(this::broadcastReceiveLoop, "BroadcastReceive").start();
 
-                // 立即发送第一次广播，然后定期发送
+                // 立即发送第一次广播，然后定期发送并清理超时设备
                 sendBroadcast();
                 broadcastHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
                         if (!broadcastRunning) return;
+                        refreshDevices();
                         sendBroadcast();
                         broadcastHandler.postDelayed(this, REFRESH_INTERVAL_MS);
                     }
@@ -462,8 +540,10 @@ public class DeviceManager {
 
             DeviceInfo device = DeviceInfo.fromJson(new JSONObject(jsonStr));
             device.setIpAddress(ip);
-            device.setTcpPort(ConnectionManager.TCP_PORT);
-            device.setUdpPort(ConnectionManager.TCP_PORT);
+            if (device.getTcpPort() <= 0) {
+                device.setTcpPort(ConnectionManager.TCP_PORT);
+            }
+            device.setUdpPort(device.getTcpPort());
             device.updateLastSeen();
 
             addOrUpdateDevice(device);
@@ -491,20 +571,20 @@ public class DeviceManager {
         }
     }
 
-    private void verifyDevice(DeviceInfo device) {
-        new Thread(() -> {
+    private void probeUdpDevice(String ipAddress) {
+        if (!broadcastRunning || broadcastHandler == null) return;
+        broadcastHandler.post(() -> {
+            if (broadcastSocket == null || broadcastSocket.isClosed()) return;
             try {
-                java.net.Socket socket = new java.net.Socket();
-                socket.connect(new InetSocketAddress(
-                        device.getIpAddress(), device.getTcpPort()), 3000);
-                socket.close();
-                device.updateLastSeen();
-                addOrUpdateDevice(device);
+                byte[] data = BROADCAST_MESSAGE.getBytes(StandardCharsets.UTF_8);
+                DatagramPacket packet = new DatagramPacket(
+                        data, data.length,
+                        InetAddress.getByName(ipAddress), BROADCAST_PORT);
+                broadcastSocket.send(packet);
             } catch (IOException e) {
-                deviceMap.remove(device.getDeviceId());
-                notifyDeviceLost(device);
+                Logger.w(TAG, "UDP probe failed for " + ipAddress + ": " + e.getMessage());
             }
-        }, "DeviceVerify").start();
+        });
     }
 
     private DeviceInfo localDeviceInfo;

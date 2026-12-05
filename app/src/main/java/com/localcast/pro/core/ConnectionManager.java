@@ -1,12 +1,15 @@
 package com.localcast.pro.core;
 
+import com.localcast.pro.utils.CodecUtils;
 import com.localcast.pro.utils.Logger;
 
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -32,9 +35,11 @@ public class ConnectionManager {
     private static final String TAG = "ConnectionManager";
     public static final int TCP_PORT = 8889;
 
-    private static final long HEARTBEAT_INTERVAL_MS = 2000;
+    private static final long HEARTBEAT_INTERVAL_MS = 1000;
     private static final long HEARTBEAT_TIMEOUT_MS = 20000;
     private static final int MAX_HANDSHAKE_CHARS = 16 * 1024;
+    private static final int LOW_LATENCY_SNDBUF = 256 * 1024;
+    private static final int LOW_LATENCY_RCVBUF = 512 * 1024;
 
     public enum ConnectionState { DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING }
 
@@ -52,13 +57,22 @@ public class ConnectionManager {
     private ScheduledExecutorService heartbeatExecutor;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong lastHeartbeatReceived = new AtomicLong(0);
+    private final AtomicLong estimatedLatencyMs = new AtomicLong(0);
 
     private String negotiatedCodec = "avc";
     private int negotiatedWidth = 1920;
     private int negotiatedHeight = 1080;
-    private int negotiatedBitrate = 4_000_000;
+    private int negotiatedBitrate = 6_500_000;
     private int negotiatedFps = 60;
-    private int requestedFps = 30;
+    private int senderWidth = 0;
+    private int senderHeight = 0;
+    private int receiverMaxWidth = 3840;
+    private int receiverMaxHeight = 2160;
+    private int receiverMaxBlocksPerSec = 0;
+    private int requestedFps = 60;
+    private String requestedResolution = "auto";
+    private String requestedBitrate = "auto";
+    private int tcpPort = TCP_PORT;
 
     private final AtomicBoolean disconnecting = new AtomicBoolean(false);
     /** 客户端已连接或正在连接 */
@@ -94,8 +108,8 @@ public class ConnectionManager {
             try {
                 serverSocket = new ServerSocket();
                 serverSocket.setReuseAddress(true);
-                serverSocket.bind(new InetSocketAddress(TCP_PORT));
-                Logger.i(TAG, "TCP server listening on port " + TCP_PORT);
+                serverSocket.bind(new InetSocketAddress(tcpPort));
+                Logger.i(TAG, "TCP server listening on port " + tcpPort);
 
                 while (serverRunning.get()) {
                     try {
@@ -128,14 +142,15 @@ public class ConnectionManager {
                 resetClientSession();
             }
 
-            client.setTcpNoDelay(true);
+            configureLowLatencySocket(client);
             client.setSoTimeout(10000);
 
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
-            PrintWriter writer = new PrintWriter(client.getOutputStream(), true);
+            // 直接按字节读取原始 InputStream，避免 BufferedReader 预读吞掉后续二进制帧字节
+            InputStream rawIn = client.getInputStream();
+            PrintWriter writer = new PrintWriter(
+                    new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true);
 
-            String requestJson = readLimitedLine(reader);
+            String requestJson = readLimitedLine(rawIn);
             if (requestJson == null) { client.close(); return; }
 
             JSONObject request = new JSONObject(requestJson);
@@ -157,6 +172,9 @@ public class ConnectionManager {
             response.put("height", negotiatedHeight);
             response.put("bitrate", negotiatedBitrate);
             response.put("fps", negotiatedFps);
+            response.put("maxDecoderWidth", receiverMaxWidth);
+            response.put("maxDecoderHeight", receiverMaxHeight);
+            response.put("maxDecoderBlocksPerSec", receiverMaxBlocksPerSec);
             writer.println(response.toString());
 
             client.setSoTimeout(0);
@@ -236,51 +254,86 @@ public class ConnectionManager {
 
     private boolean connectOnce(String host) throws Exception {
         Socket socket = new Socket();
-        socket.connect(new InetSocketAddress(host, TCP_PORT), 5000);
-        socket.setTcpNoDelay(true);
-        socket.setSoTimeout(10000);
+        boolean handshaked = false;
+        try {
+            socket.connect(new InetSocketAddress(host, tcpPort), 5000);
+            configureLowLatencySocket(socket);
+            socket.setSoTimeout(10000);
 
-        BufferedReader reader = new BufferedReader(
-                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-        PrintWriter writer = new PrintWriter(socket.getOutputStream(), true);
+            // 直接按字节读取原始 InputStream，避免 BufferedReader 预读吞掉后续二进制帧字节
+            InputStream rawIn = socket.getInputStream();
+            PrintWriter writer = new PrintWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
 
-        JSONObject request = new JSONObject();
-        request.put("command", "CONNECT_REQUEST");
-        request.put("deviceInfo", localDevice.toJson());
-        request.put("supportedCodecs", localDevice.isHevcSupported() ? "hevc,avc" : "avc");
-        request.put("screenWidth", localDevice.getScreenWidth());
-        request.put("screenHeight", localDevice.getScreenHeight());
-        request.put("requestedFps", requestedFps);
-        writer.println(request.toString());
+            JSONObject request = new JSONObject();
+            request.put("command", "CONNECT_REQUEST");
+            request.put("deviceInfo", localDevice.toJson());
+            request.put("supportedCodecs", localDevice.isHevcSupported() ? "hevc,avc" : "avc");
+            request.put("screenWidth", localDevice.getScreenWidth());
+            request.put("screenHeight", localDevice.getScreenHeight());
+            request.put("requestedFps", requestedFps);
+            request.put("requestedResolution", requestedResolution);
+            request.put("requestedBitrate", requestedBitrate);
+            writer.println(request.toString());
 
-        String responseJson = readLimitedLine(reader);
-        if (responseJson == null) throw new IOException("No response");
+            String responseJson = readLimitedLine(rawIn);
+            if (responseJson == null) throw new IOException("No response");
 
-        JSONObject response = new JSONObject(responseJson);
-        if (!"OK".equals(response.optString("status", ""))) {
-            throw new IOException("Rejected: " + response.optString("status"));
+            JSONObject response = new JSONObject(responseJson);
+            if (!"OK".equals(response.optString("status", ""))) {
+                throw new IOException("Rejected: " + response.optString("status"));
+            }
+
+            this.remoteDevice = DeviceInfo.fromJson(response.getJSONObject("deviceInfo"));
+            this.negotiatedCodec = response.optString("codec", "avc");
+            this.negotiatedWidth = response.optInt("width", localDevice.getScreenWidth());
+            this.negotiatedHeight = response.optInt("height", localDevice.getScreenHeight());
+            this.negotiatedBitrate = response.optInt("bitrate", 6_500_000);
+            this.negotiatedFps = response.optInt("fps", 60);
+            this.senderWidth = localDevice.getScreenWidth();
+            this.senderHeight = localDevice.getScreenHeight();
+            this.receiverMaxWidth = response.optInt("maxDecoderWidth", 3840);
+            this.receiverMaxHeight = response.optInt("maxDecoderHeight", 2160);
+            this.receiverMaxBlocksPerSec = response.optInt("maxDecoderBlocksPerSec", 0);
+
+            socket.setSoTimeout(0);
+
+            this.dataSocket = socket;
+            this.streamTransport = new StreamTransport();
+            this.streamTransport.attach(socket);
+            handshaked = true;
+            disconnecting.set(false);
+
+            Logger.i(TAG, "Handshake OK (client). Codec=" + negotiatedCodec +
+                    " " + negotiatedWidth + "x" + negotiatedHeight);
+
+            setState(ConnectionState.CONNECTED);
+            notifyDeviceConnected();
+            return true;
+        } finally {
+            if (!handshaked) {
+                try { socket.close(); } catch (IOException ignored) {}
+            }
         }
+    }
 
-        this.remoteDevice = DeviceInfo.fromJson(response.getJSONObject("deviceInfo"));
-        this.negotiatedCodec = response.optString("codec", "avc");
-        this.negotiatedWidth = response.optInt("width", localDevice.getScreenWidth());
-        this.negotiatedHeight = response.optInt("height", localDevice.getScreenHeight());
-        this.negotiatedBitrate = response.optInt("bitrate", 4000000);
-        this.negotiatedFps = response.optInt("fps", 60);
-
-        socket.setSoTimeout(0);
-
-        this.dataSocket = socket;
-        this.streamTransport = new StreamTransport();
-        this.streamTransport.attach(socket);
-        disconnecting.set(false);
-
-        Logger.i(TAG, "Handshake OK (client). Codec=" + negotiatedCodec +
-                " " + negotiatedWidth + "x" + negotiatedHeight);
-
-        setState(ConnectionState.CONNECTED);
-        notifyDeviceConnected();
-        return true;
+    /** Reject oversized or unterminated peer handshakes before parsing JSON (raw stream safe). */
+    static String readLimitedLine(InputStream in) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        int next;
+        while ((next = in.read()) != -1) {
+            if (next == '\n') {
+                return buffer.toString(StandardCharsets.UTF_8.name());
+            }
+            if (buffer.size() >= MAX_HANDSHAKE_CHARS) {
+                throw new IOException("Handshake too large");
+            }
+            if (next != '\r') {
+                buffer.write(next);
+            }
+        }
+        if (buffer.size() == 0) return null;
+        throw new IOException("Unterminated handshake");
     }
 
     /** Reject oversized or unterminated peer handshakes before parsing JSON. */
@@ -319,6 +372,7 @@ public class ConnectionManager {
             dataSocket = null;
         }
         remoteDevice = null;
+        estimatedLatencyMs.set(0);
         pendingConnectedNotification = false;
         if (clearClientActive) {
             clientActive.set(false);
@@ -355,19 +409,144 @@ public class ConnectionManager {
         // and producing a connected-but-black-screen session.
         negotiatedCodec = "avc";
 
-        int senderW = request.optInt("screenWidth", 1920);
-        int senderH = request.optInt("screenHeight", 1080);
-        negotiatedWidth = Math.min(senderW, localDevice.getScreenWidth());
-        negotiatedHeight = Math.min(senderH, localDevice.getScreenHeight());
-        negotiatedWidth = (negotiatedWidth % 2 == 0) ? negotiatedWidth : negotiatedWidth - 1;
-        negotiatedHeight = (negotiatedHeight % 2 == 0) ? negotiatedHeight : negotiatedHeight - 1;
+        int[] hwLimits = CodecUtils.getHardwareDecoderLimits(CodecUtils.MIME_AVC);
+        if (hwLimits != null) {
+            receiverMaxWidth = Math.max(1280, hwLimits[0]);
+            receiverMaxHeight = Math.max(720, hwLimits[1]);
+            receiverMaxBlocksPerSec = Math.max(0, hwLimits[2]);
+        } else {
+            receiverMaxWidth = 3840;
+            receiverMaxHeight = 2160;
+            receiverMaxBlocksPerSec = 0;
+        }
 
-        negotiatedFps = sanitizeFps(request.optInt("requestedFps", 30));
-        negotiatedBitrate = com.localcast.pro.utils.CodecUtils
+        senderWidth = request.optInt("screenWidth", 1920);
+        senderHeight = request.optInt("screenHeight", 1080);
+        negotiatedFps = sanitizeFps(request.optInt("requestedFps", 60));
+        String resolutionPref = request.optString("requestedResolution", "auto");
+        int[] negotiatedSize = calculateNegotiatedSize(
+                senderWidth, senderHeight,
+                localDevice.getScreenWidth(), localDevice.getScreenHeight(),
+                resolutionPref,
+                receiverMaxWidth, receiverMaxHeight, receiverMaxBlocksPerSec, negotiatedFps);
+        negotiatedWidth = negotiatedSize[0];
+        negotiatedHeight = negotiatedSize[1];
+
+        int defaultBitrate = CodecUtils
                 .calculateRecommendedBitrate(negotiatedWidth, negotiatedHeight, negotiatedFps);
+        String bitratePref = request.optString("requestedBitrate", "auto");
+        negotiatedBitrate = resolveBitratePreference(bitratePref, defaultBitrate);
 
         Logger.i(TAG, "Negotiated: " + negotiatedCodec + " " +
-                negotiatedWidth + "x" + negotiatedHeight + "@" + negotiatedFps + "fps");
+                negotiatedWidth + "x" + negotiatedHeight + "@" + negotiatedFps + "fps "
+                + (negotiatedBitrate / 1000) + "kbps (sender=" + senderWidth + "x" + senderHeight
+                + ", hwMax=" + receiverMaxWidth + "x" + receiverMaxHeight + ")");
+    }
+
+    /**
+     * 等比计算协商分辨率（兼容旧 5 参签名）。
+     */
+    static int[] calculateNegotiatedSize(int senderW, int senderH,
+                                         int receiverW, int receiverH,
+                                         String resolutionPref) {
+        return calculateNegotiatedSize(senderW, senderH, receiverW, receiverH,
+                resolutionPref, 3840, 2160, 0, 60);
+    }
+
+    /**
+     * 等比计算协商分辨率（方向无关，不误压竖屏设备，并受接收端硬件解码上限与宏块吞吐约束）。
+     */
+    static int[] calculateNegotiatedSize(int senderW, int senderH,
+                                         int receiverW, int receiverH,
+                                         String resolutionPref,
+                                         int maxDecoderW, int maxDecoderH,
+                                         int maxDecoderBlocksPerSec, int targetFps) {
+        int safeSenderW = senderW > 0 ? senderW : 1920;
+        int safeSenderH = senderH > 0 ? senderH : 1080;
+        int safeRecvW = receiverW > 0 ? receiverW : 1920;
+        int safeRecvH = receiverH > 0 ? receiverH : 1080;
+
+        int hwMaxW = maxDecoderW > 0 ? maxDecoderW : 3840;
+        int hwMaxH = maxDecoderH > 0 ? maxDecoderH : 2160;
+        double scaleToHwAxes = Math.min(1.0,
+                Math.min((double) hwMaxW / safeSenderW, (double) hwMaxH / safeSenderH));
+
+        int recvLong = Math.max(safeRecvW, safeRecvH);
+        int recvShort = Math.min(safeRecvW, safeRecvH);
+        int senderLong = Math.max(safeSenderW, safeSenderH);
+        int senderShort = Math.min(safeSenderW, safeSenderH);
+
+        int maxLongEdge;
+        int maxShortEdge;
+        String pref = resolutionPref != null ? resolutionPref : "auto";
+        switch (pref) {
+            case "360p":
+                maxLongEdge = 640; maxShortEdge = 360; break;
+            case "720p":
+                maxLongEdge = 1280; maxShortEdge = 720; break;
+            case "1080p":
+                maxLongEdge = 1920; maxShortEdge = 1080; break;
+            case "1440p":
+                maxLongEdge = 2560; maxShortEdge = 1440; break;
+            case "4k":
+                maxLongEdge = 3840; maxShortEdge = 2160; break;
+            case "native":
+                maxLongEdge = senderLong; maxShortEdge = senderShort; break;
+            case "auto":
+            default:
+                // 方向无关匹配接收端物理显示长短边：避免竖屏手机被横屏 1920x1080 压成 496x1080，
+                // 同时避免在 1080p 电视上默认超采样越过 1920x1088 像素阈值触发盒子 4K 多 Slice 硬解卡顿；
+                // 4K 电视下 recvLong=3840 自动解锁最高清晰度，或可通过设置选 "原生分辨率"
+                maxLongEdge = recvLong;
+                maxShortEdge = recvShort;
+                break;
+        }
+
+        double scaleToPref = Math.min(1.0,
+                Math.min((double) maxLongEdge / senderLong, (double) maxShortEdge / senderShort));
+        double scale = Math.min(scaleToHwAxes, scaleToPref);
+
+        // 若接收端上报了硬件宏块吞吐上限（如 972,000 mb/s），确保目标帧率下不超出解码器实时上限
+        if (maxDecoderBlocksPerSec > 0 && targetFps > 0) {
+            double maxMbPerFrame = (maxDecoderBlocksPerSec / (double) targetFps) * 0.92;
+            double currentMbs = ((safeSenderW * scale + 15.0) / 16.0)
+                    * ((safeSenderH * scale + 15.0) / 16.0);
+            if (currentMbs > maxMbPerFrame && maxMbPerFrame > 0) {
+                scale *= Math.sqrt(maxMbPerFrame / currentMbs);
+            }
+        }
+
+        int width = Math.max(240, (int) Math.round(safeSenderW * scale));
+        int height = Math.max(240, (int) Math.round(safeSenderH * scale));
+        // 宽度按 16 字节对齐（匹配 H.264 宏块与电视硬件解码器 stride），高度按偶数对齐
+        width = Math.max(240, (width / 16) * 16);
+        height = (height % 2 == 0) ? height : height - 1;
+        return new int[]{width, height};
+    }
+
+    private static void configureLowLatencySocket(Socket socket) {
+        try { socket.setTcpNoDelay(true); } catch (Exception ignored) {}
+        try { socket.setSendBufferSize(LOW_LATENCY_SNDBUF); } catch (Exception ignored) {}
+        try { socket.setReceiveBufferSize(LOW_LATENCY_RCVBUF); } catch (Exception ignored) {}
+        try {
+            // DSCP EF (0xB8) 提示路由器/Wi-Fi WMM 走低延迟实时视频/语音队列
+            socket.setTrafficClass(0xB8);
+        } catch (Exception e) {
+            try { socket.setTrafficClass(0x10); } catch (Exception ignored) {}
+        }
+    }
+
+    static int resolveBitratePreference(String bitratePref, int recommendedBitrate) {
+        if (bitratePref == null || "auto".equals(bitratePref)) {
+            return recommendedBitrate;
+        }
+        switch (bitratePref) {
+            case "low":     return 1_500_000;
+            case "medium":  return 4_000_000;
+            case "high":    return 10_000_000;
+            case "extreme": return 20_000_000;
+            default:        return recommendedBitrate;
+        }
     }
 
     // ==================== 心跳 ====================
@@ -400,6 +579,27 @@ public class ConnectionManager {
 
     public void updateHeartbeat() {
         lastHeartbeatReceived.set(System.currentTimeMillis());
+    }
+
+    /** 处理心跳 PING/PONG，实时估算单向网络延迟（RTT/2） */
+    public void handleHeartbeatFrame(long timestampNanos, byte flags) {
+        updateHeartbeat();
+        StreamTransport transport = this.streamTransport;
+        if ((flags & StreamTransport.FLAG_HEARTBEAT_ACK) != 0) {
+            long rttNs = System.nanoTime() - timestampNanos;
+            if (rttNs >= 0 && rttNs < 10_000_000_000L) {
+                long oneWayMs = Math.max(1L, Math.round(rttNs / 2_000_000.0));
+                long prev = estimatedLatencyMs.get();
+                long smoothed = (prev <= 0) ? oneWayMs : Math.round(prev * 0.6 + oneWayMs * 0.4);
+                estimatedLatencyMs.set(Math.max(1L, smoothed));
+            }
+        } else if (transport != null && transport.isRunning()) {
+            transport.sendHeartbeatSafe(timestampNanos, StreamTransport.FLAG_HEARTBEAT_ACK);
+        }
+    }
+
+    public long getEstimatedLatencyMs() {
+        return estimatedLatencyMs.get();
     }
 
     // ==================== 断开 ====================
@@ -458,8 +658,39 @@ public class ConnectionManager {
     public int getNegotiatedHeight() { return negotiatedHeight; }
     public int getNegotiatedBitrate() { return negotiatedBitrate; }
     public int getNegotiatedFps() { return negotiatedFps; }
+    public int getSenderWidth() { return senderWidth; }
+    public int getSenderHeight() { return senderHeight; }
+    public String getRequestedResolution() { return requestedResolution; }
+    public String getRequestedBitrate() { return requestedBitrate; }
+    public int getReceiverMaxWidth() { return receiverMaxWidth; }
+    public int getReceiverMaxHeight() { return receiverMaxHeight; }
+    public int getReceiverMaxBlocksPerSec() { return receiverMaxBlocksPerSec; }
+    public void setSenderDimensions(int w, int h) {
+        if (w > 0 && h > 0) {
+            this.senderWidth = w;
+            this.senderHeight = h;
+        }
+    }
+    public void setNegotiatedDimensions(int w, int h) {
+        if (w > 0 && h > 0) {
+            this.negotiatedWidth = w;
+            this.negotiatedHeight = h;
+        }
+    }
     public void setRequestedFps(int fps) { requestedFps = sanitizeFps(fps); }
     public void setNegotiatedFps(int fps) { negotiatedFps = sanitizeFps(fps); }
+    public void setRequestedResolution(String res) {
+        requestedResolution = (res != null && !res.isEmpty()) ? res : "auto";
+    }
+    public void setRequestedBitrate(String br) {
+        requestedBitrate = (br != null && !br.isEmpty()) ? br : "auto";
+    }
+    public int getTcpPort() { return tcpPort; }
+    public void setTcpPort(int port) {
+        if (port >= 1024 && port <= 65535) {
+            this.tcpPort = port;
+        }
+    }
 
     private static int sanitizeFps(int fps) {
         return fps >= 120 ? 120 : (fps >= 60 ? 60 : 30);

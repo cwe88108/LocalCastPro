@@ -15,6 +15,7 @@ import com.localcast.pro.utils.Logger;
 
 import java.nio.ByteBuffer;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -33,9 +34,9 @@ public class AudioDecoder {
     private static final int CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_MONO;
     private static final int AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT;
 
-    private static final int MIN_BUFFER_SIZE = 4096;
-    /** 约 240ms @ 48kHz AAC 帧，超出则丢弃旧帧防止音画不同步/叠音 */
-    private static final int MAX_QUEUE_FRAMES = 12;
+    private static final int MIN_BUFFER_SIZE = 2048;
+    /** 约 85ms @ 48kHz AAC 帧，紧缩上限防止音画滞后 */
+    private static final int MAX_QUEUE_FRAMES = 4;
     private static final int ADTS_HEADER_SIZE = 7;
     private static final byte[] AAC_ASC = new byte[]{(byte) 0x11, (byte) 0x88};
 
@@ -88,7 +89,7 @@ public class AudioDecoder {
             decoder.start();
 
             int minBuffer = AudioTrack.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT);
-            int bufferSize = Math.max(minBuffer * 2, MIN_BUFFER_SIZE);
+            int bufferSize = Math.max(minBuffer, MIN_BUFFER_SIZE);
             audioTrack = createAudioTrack(bufferSize);
 
             audioThread = new HandlerThread("AudioDecoderThread",
@@ -124,6 +125,15 @@ public class AudioDecoder {
                             .build())
                     .setBufferSizeInBytes(bufferSize)
                     .setTransferMode(AudioTrack.MODE_STREAM);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+                    return builder.build();
+                } catch (Exception e) {
+                    Logger.w(TAG, "Low-latency AudioTrack failed, falling back: " + e.getMessage());
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE);
+                }
+            }
             return builder.build();
         }
         return new AudioTrack(
@@ -171,14 +181,16 @@ public class AudioDecoder {
 
         while (running.get()) {
             try {
-                boolean fed = false;
-                while (feedDecoder()) {
-                    fed = true;
+                AudioInput first = inputQueue.poll(10, TimeUnit.MILLISECONDS);
+                if (first != null) {
+                    feedDecoder(first);
+                    while (running.get()) {
+                        AudioInput next = inputQueue.pollFirst();
+                        if (next == null) break;
+                        feedDecoder(next);
+                    }
                 }
                 drainAndPlay();
-                if (!fed && inputQueue.isEmpty()) {
-                    Thread.sleep(2);
-                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -194,18 +206,20 @@ public class AudioDecoder {
         Logger.i(TAG, "Audio decode/play loop stopped");
     }
 
-    private boolean feedDecoder() {
-        AudioInput input = inputQueue.peekFirst();
-        if (input == null) return false;
+    private void feedDecoder(AudioInput input) {
+        if (input == null) return;
 
         try {
             int inputIndex = decoder.dequeueInputBuffer(5000);
             if (inputIndex < 0) {
-                return false;
+                return;
             }
 
             ByteBuffer inputBuffer = decoder.getInputBuffer(inputIndex);
-            if (inputBuffer == null) return false;
+            if (inputBuffer == null) {
+                decoder.queueInputBuffer(inputIndex, 0, 0, 0, 0);
+                return;
+            }
 
             int offset = input.offset;
             int size = input.size;
@@ -218,24 +232,20 @@ public class AudioDecoder {
                 size -= ADTS_HEADER_SIZE;
             }
             if (size <= 0) {
-                inputQueue.pollFirst();
-                return true;
+                decoder.queueInputBuffer(inputIndex, 0, 0, 0, 0);
+                return;
             }
 
             inputBuffer.clear();
             if (size > inputBuffer.remaining()) {
                 Logger.w(TAG, "AAC payload too large for input buffer: " + size);
-                inputQueue.pollFirst();
-                return true;
+                decoder.queueInputBuffer(inputIndex, 0, 0, 0, 0);
+                return;
             }
             inputBuffer.put(data, offset, size);
             decoder.queueInputBuffer(inputIndex, 0, size, input.presentationTimeUs, 0);
-            inputQueue.pollFirst();
-            return true;
         } catch (Exception e) {
             Logger.e(TAG, "Feed audio decoder error", e);
-            inputQueue.pollFirst();
-            return false;
         }
     }
 
@@ -310,13 +320,23 @@ public class AudioDecoder {
                 audioTrack.release();
                 audioTrack = null;
             }
-            if (decoder != null) {
-                decoder.stop();
-                decoder.release();
-                decoder = null;
-            }
         } catch (Exception e) {
-            Logger.e(TAG, "Error releasing audio resources", e);
+            Logger.e(TAG, "Error releasing AudioTrack", e);
+            audioTrack = null;
+        }
+        MediaCodec codec = this.decoder;
+        this.decoder = null;
+        if (codec != null) {
+            try {
+                codec.stop();
+            } catch (Exception e) {
+                Logger.d(TAG, "Ignoring AudioDecoder.stop() error: " + e.getMessage());
+            }
+            try {
+                codec.release();
+            } catch (Exception e) {
+                Logger.e(TAG, "Error releasing AudioDecoder", e);
+            }
         }
     }
 

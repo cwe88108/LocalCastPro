@@ -82,7 +82,7 @@ public class CastService extends Service {
             isCasting = false;
             statusText = "已停止";
             releaseCastWakeLock();
-            stopForeground(STOP_FOREGROUND_REMOVE);
+            removeForegroundNotification();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -185,8 +185,16 @@ public class CastService extends Service {
     private void stopSelfSafely() {
         isCasting = false;
         releaseCastWakeLock();
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        removeForegroundNotification();
         stopSelf();
+    }
+
+    private void removeForegroundNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            stopForeground(true);
+        }
     }
 
     private void acquireCastWakeLock() {

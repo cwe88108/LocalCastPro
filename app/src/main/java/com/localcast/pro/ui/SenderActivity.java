@@ -118,6 +118,7 @@ public class SenderActivity extends AppCompatActivity {
                         return true;
                     case MotionEvent.ACTION_UP:
                         v.animate().x(initX).y(initY).setDuration(300).start();
+                        v.performClick();
                         return true;
                 }
                 return false;
@@ -127,7 +128,11 @@ public class SenderActivity extends AppCompatActivity {
         // 回调
         castManager.setOnCastStateListener(new CastManager.OnCastStateListener() {
             @Override public void onModeChanged(CastManager.CastMode m) {
-                if (m == CastManager.CastMode.IDLE) finish();
+                if (m == CastManager.CastMode.IDLE) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing()) finish();
+                    });
+                }
             }
 
             @Override
@@ -204,13 +209,16 @@ public class SenderActivity extends AppCompatActivity {
 
     private void toggleFullscreen() {
         senderFullscreen = !senderFullscreen;
-        if (senderFullscreen) {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-            btnFullscreen.setText("退出全屏");
-        } else {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-            btnFullscreen.setText("全屏");
+        try {
+            if (senderFullscreen) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } else {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+        } catch (IllegalStateException e) {
+            Logger.w(TAG, "setRequestedOrientation ignored: " + e.getMessage());
         }
+        btnFullscreen.setText(senderFullscreen ? "退出全屏" : "全屏");
         castManager.setSenderFullscreenCapture(senderFullscreen);
         sendDisplayControlCommand(senderFullscreen ? (byte) 1 : (byte) 2);
     }
