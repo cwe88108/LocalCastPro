@@ -45,6 +45,12 @@ public class StreamTransport {
     public static final byte COMMAND_FULLSCREEN_EXIT = 2;
     public static final byte COMMAND_VIDEO_RECONFIGURE = 3;
     public static final byte COMMAND_REQUEST_KEYFRAME = 4;
+    public static final byte COMMAND_CODEC_FALLBACK_AVC = 5;
+
+    // COMMAND_VIDEO_RECONFIGURE 可选第 18 字节编解码格式标识（兼容旧版 17 字节载荷）
+    public static final byte RECONFIGURE_CODEC_KEEP = 0;
+    public static final byte RECONFIGURE_CODEC_AVC = 1;
+    public static final byte RECONFIGURE_CODEC_HEVC = 2;
 
     private Socket socket;
     private DataInputStream inputStream;
@@ -160,6 +166,17 @@ public class StreamTransport {
             onCongestionRequestKeyFrame.run();
         }
         return !needKeyFrame;
+    }
+
+    /**
+     * 清空尚未发出的异步视频帧队列：在切换分辨率或编解码格式并下发控制帧前调用，
+     * 防止旧格式/旧分辨率视频帧在控制帧之后到达接收端造成解码器错乱。
+     */
+    public void clearPendingVideoFrames() {
+        synchronized (videoQueueLock) {
+            videoSendQueue.clear();
+            droppingUntilKeyFrame = false;
+        }
     }
 
     private void dropPendingNormalFramesLocked() {

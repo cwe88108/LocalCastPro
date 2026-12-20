@@ -34,6 +34,8 @@ public class ConnectionManager {
 
     private static final String TAG = "ConnectionManager";
     public static final int TCP_PORT = 8889;
+    /** 协议版本 2：支持安全的双向 HEVC 协商与运行期编解码回退同步 */
+    public static final int PROTOCOL_VERSION = 2;
 
     private static final long HEARTBEAT_INTERVAL_MS = 1000;
     private static final long HEARTBEAT_TIMEOUT_MS = 20000;
@@ -59,7 +61,7 @@ public class ConnectionManager {
     private final AtomicLong lastHeartbeatReceived = new AtomicLong(0);
     private final AtomicLong estimatedLatencyMs = new AtomicLong(0);
 
-    private String negotiatedCodec = "avc";
+    private volatile String negotiatedCodec = "avc";
     private int negotiatedWidth = 1920;
     private int negotiatedHeight = 1080;
     private int negotiatedBitrate = 6_500_000;
@@ -69,10 +71,22 @@ public class ConnectionManager {
     private int receiverMaxWidth = 3840;
     private int receiverMaxHeight = 2160;
     private int receiverMaxBlocksPerSec = 0;
+    private int receiverAvcMaxWidth = 3840;
+    private int receiverAvcMaxHeight = 2160;
+    private int receiverAvcMaxBlocksPerSec = 0;
     private int requestedFps = 60;
     private String requestedResolution = "auto";
     private String requestedBitrate = "auto";
+    private String requestedCodec = "auto";
+    private volatile String localCodecPreference = "auto";
+    private volatile String activeSessionCodecOverride = null;
     private int tcpPort = TCP_PORT;
+
+    public interface CodecPreferenceProvider {
+        String getCodecPreference();
+    }
+
+    private CodecPreferenceProvider localCodecPreferenceProvider;
 
     private final AtomicBoolean disconnecting = new AtomicBoolean(false);
     /** 客户端已连接或正在连接 */
@@ -166,6 +180,7 @@ public class ConnectionManager {
             JSONObject response = new JSONObject();
             response.put("command", "CONNECT_RESPONSE");
             response.put("status", "OK");
+            response.put("protocolVersion", PROTOCOL_VERSION);
             response.put("deviceInfo", localDevice.toJson());
             response.put("codec", negotiatedCodec);
             response.put("width", negotiatedWidth);
@@ -175,6 +190,9 @@ public class ConnectionManager {
             response.put("maxDecoderWidth", receiverMaxWidth);
             response.put("maxDecoderHeight", receiverMaxHeight);
             response.put("maxDecoderBlocksPerSec", receiverMaxBlocksPerSec);
+            response.put("avcMaxDecoderWidth", receiverAvcMaxWidth);
+            response.put("avcMaxDecoderHeight", receiverAvcMaxHeight);
+            response.put("avcMaxDecoderBlocksPerSec", receiverAvcMaxBlocksPerSec);
             writer.println(response.toString());
 
             client.setSoTimeout(0);
@@ -265,10 +283,23 @@ public class ConnectionManager {
             PrintWriter writer = new PrintWriter(
                     new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
 
+            // 严格按发送端硬件编码能力上报支持列表（不混用解码能力），重连复用活跃会话时锁定当前编码格式
+            String codecOverride = activeSessionCodecOverride;
+            boolean canEncodeHevc = CodecUtils.isHevcEncoderSupported();
+            String effectiveRequestedCodec = codecOverride != null ? codecOverride : requestedCodec;
+            String supportedCodecs;
+            if ("avc".equalsIgnoreCase(effectiveRequestedCodec) || !canEncodeHevc) {
+                supportedCodecs = "avc";
+            } else {
+                supportedCodecs = "hevc,avc";
+            }
+
             JSONObject request = new JSONObject();
             request.put("command", "CONNECT_REQUEST");
+            request.put("protocolVersion", PROTOCOL_VERSION);
             request.put("deviceInfo", localDevice.toJson());
-            request.put("supportedCodecs", localDevice.isHevcSupported() ? "hevc,avc" : "avc");
+            request.put("supportedCodecs", supportedCodecs);
+            request.put("requestedCodec", effectiveRequestedCodec);
             request.put("screenWidth", localDevice.getScreenWidth());
             request.put("screenHeight", localDevice.getScreenHeight());
             request.put("requestedFps", requestedFps);
@@ -285,7 +316,7 @@ public class ConnectionManager {
             }
 
             this.remoteDevice = DeviceInfo.fromJson(response.getJSONObject("deviceInfo"));
-            this.negotiatedCodec = response.optString("codec", "avc");
+            this.negotiatedCodec = sanitizeCodecKey(response.optString("codec", "avc"));
             this.negotiatedWidth = response.optInt("width", localDevice.getScreenWidth());
             this.negotiatedHeight = response.optInt("height", localDevice.getScreenHeight());
             this.negotiatedBitrate = response.optInt("bitrate", 6_500_000);
@@ -295,6 +326,9 @@ public class ConnectionManager {
             this.receiverMaxWidth = response.optInt("maxDecoderWidth", 3840);
             this.receiverMaxHeight = response.optInt("maxDecoderHeight", 2160);
             this.receiverMaxBlocksPerSec = response.optInt("maxDecoderBlocksPerSec", 0);
+            this.receiverAvcMaxWidth = response.optInt("avcMaxDecoderWidth", receiverMaxWidth);
+            this.receiverAvcMaxHeight = response.optInt("avcMaxDecoderHeight", receiverMaxHeight);
+            this.receiverAvcMaxBlocksPerSec = response.optInt("avcMaxDecoderBlocksPerSec", receiverMaxBlocksPerSec);
 
             socket.setSoTimeout(0);
 
@@ -404,20 +438,46 @@ public class ConnectionManager {
     // ==================== 协商 ====================
 
     private void negotiateCodecParams(JSONObject request) {
-        // AVC is the stable interoperability baseline. A runtime HEVC fallback
-        // previously changed only the sender, leaving the receiver decoding HEVC
-        // and producing a connected-but-black-screen session.
-        negotiatedCodec = "avc";
+        int peerProtocolVersion = request.optInt("protocolVersion", 1);
+        String senderSupportedCodecs = request.optString("supportedCodecs", "avc");
+        String senderRequestedCodec = request.optString("requestedCodec", "auto");
+        String receiverPref = localCodecPreferenceProvider != null
+                ? localCodecPreferenceProvider.getCodecPreference()
+                : localCodecPreference;
+        boolean receiverHevcOk = CodecUtils.isHevcDecoderSupported();
 
-        int[] hwLimits = CodecUtils.getHardwareDecoderLimits(CodecUtils.MIME_AVC);
+        negotiatedCodec = resolveNegotiatedCodec(
+                peerProtocolVersion,
+                senderSupportedCodecs,
+                senderRequestedCodec,
+                receiverPref,
+                receiverHevcOk);
+
+        // 始终查询 AVC 硬件解码上限，用于向发送端提供运行期 HEVC->AVC 回退时的分辨率保护基线
+        int[] avcLimits = CodecUtils.getHardwareDecoderLimits(CodecUtils.MIME_AVC);
+        if (avcLimits != null) {
+            receiverAvcMaxWidth = Math.max(1280, avcLimits[0]);
+            receiverAvcMaxHeight = Math.max(720, avcLimits[1]);
+            receiverAvcMaxBlocksPerSec = Math.max(0, avcLimits[2]);
+        } else {
+            receiverAvcMaxWidth = 3840;
+            receiverAvcMaxHeight = 2160;
+            receiverAvcMaxBlocksPerSec = 0;
+        }
+
+        String negotiatedMime = "hevc".equals(negotiatedCodec)
+                ? CodecUtils.MIME_HEVC : CodecUtils.MIME_AVC;
+        int[] hwLimits = "hevc".equals(negotiatedCodec)
+                ? CodecUtils.getHardwareDecoderLimits(CodecUtils.MIME_HEVC)
+                : avcLimits;
         if (hwLimits != null) {
             receiverMaxWidth = Math.max(1280, hwLimits[0]);
             receiverMaxHeight = Math.max(720, hwLimits[1]);
             receiverMaxBlocksPerSec = Math.max(0, hwLimits[2]);
         } else {
-            receiverMaxWidth = 3840;
-            receiverMaxHeight = 2160;
-            receiverMaxBlocksPerSec = 0;
+            receiverMaxWidth = receiverAvcMaxWidth;
+            receiverMaxHeight = receiverAvcMaxHeight;
+            receiverMaxBlocksPerSec = receiverAvcMaxBlocksPerSec;
         }
 
         senderWidth = request.optInt("screenWidth", 1920);
@@ -432,15 +492,51 @@ public class ConnectionManager {
         negotiatedWidth = negotiatedSize[0];
         negotiatedHeight = negotiatedSize[1];
 
-        int defaultBitrate = CodecUtils
-                .calculateRecommendedBitrate(negotiatedWidth, negotiatedHeight, negotiatedFps);
+        int defaultBitrate = CodecUtils.calculateRecommendedBitrate(
+                negotiatedWidth, negotiatedHeight, negotiatedFps, negotiatedMime);
         String bitratePref = request.optString("requestedBitrate", "auto");
         negotiatedBitrate = resolveBitratePreference(bitratePref, defaultBitrate);
 
-        Logger.i(TAG, "Negotiated: " + negotiatedCodec + " " +
-                negotiatedWidth + "x" + negotiatedHeight + "@" + negotiatedFps + "fps "
+        Logger.i(TAG, "Negotiated: " + negotiatedCodec + " (proto=" + peerProtocolVersion
+                + ", senderPref=" + senderRequestedCodec + ", receiverPref=" + receiverPref + ") "
+                + negotiatedWidth + "x" + negotiatedHeight + "@" + negotiatedFps + "fps "
                 + (negotiatedBitrate / 1000) + "kbps (sender=" + senderWidth + "x" + senderHeight
-                + ", hwMax=" + receiverMaxWidth + "x" + receiverMaxHeight + ")");
+                + ", hwMax=" + receiverMaxWidth + "x" + receiverMaxHeight
+                + ", mb/s=" + receiverMaxBlocksPerSec + ")");
+    }
+
+    /**
+     * 双向编解码协商：
+     * 1. 仅对协议版本 >= 2（具备双向运行期降级同步能力）的发送端开放 HEVC，兼容旧版本零黑屏；
+     * 2. 任意一端锁定 avc 时强制回退 H.264；
+     * 3. 双端均支持硬件 HEVC 时优先 H.265，避开部分电视盒子老 H.264 驱动缺陷并显著降低码率。
+     */
+    static String resolveNegotiatedCodec(int peerProtocolVersion,
+                                         String senderSupportedCodecs,
+                                         String senderRequestedCodec,
+                                         String receiverLocalCodecPref,
+                                         boolean receiverHevcDecoderSupported) {
+        if (peerProtocolVersion < PROTOCOL_VERSION) {
+            return "avc";
+        }
+        if ("avc".equalsIgnoreCase(senderRequestedCodec)
+                || "avc".equalsIgnoreCase(receiverLocalCodecPref)) {
+            return "avc";
+        }
+        boolean senderSupportsHevc = false;
+        if (senderSupportedCodecs != null) {
+            for (String token : senderSupportedCodecs.split(",")) {
+                if ("hevc".equalsIgnoreCase(token.trim())) {
+                    senderSupportsHevc = true;
+                    break;
+                }
+            }
+        }
+        return (senderSupportsHevc && receiverHevcDecoderSupported) ? "hevc" : "avc";
+    }
+
+    private static String sanitizeCodecKey(String codec) {
+        return "hevc".equalsIgnoreCase(codec) ? "hevc" : "avc";
     }
 
     /**
@@ -654,6 +750,12 @@ public class ConnectionManager {
     public DeviceInfo getRemoteDevice() { return remoteDevice; }
     public StreamTransport getStreamTransport() { return streamTransport; }
     public String getNegotiatedCodec() { return negotiatedCodec; }
+    public String getNegotiatedMimeType() {
+        return "hevc".equalsIgnoreCase(negotiatedCodec) ? CodecUtils.MIME_HEVC : CodecUtils.MIME_AVC;
+    }
+    public void setNegotiatedCodec(String codec) {
+        this.negotiatedCodec = sanitizeCodecKey(codec);
+    }
     public int getNegotiatedWidth() { return negotiatedWidth; }
     public int getNegotiatedHeight() { return negotiatedHeight; }
     public int getNegotiatedBitrate() { return negotiatedBitrate; }
@@ -662,9 +764,13 @@ public class ConnectionManager {
     public int getSenderHeight() { return senderHeight; }
     public String getRequestedResolution() { return requestedResolution; }
     public String getRequestedBitrate() { return requestedBitrate; }
+    public String getRequestedCodec() { return requestedCodec; }
     public int getReceiverMaxWidth() { return receiverMaxWidth; }
     public int getReceiverMaxHeight() { return receiverMaxHeight; }
     public int getReceiverMaxBlocksPerSec() { return receiverMaxBlocksPerSec; }
+    public int getReceiverAvcMaxWidth() { return receiverAvcMaxWidth; }
+    public int getReceiverAvcMaxHeight() { return receiverAvcMaxHeight; }
+    public int getReceiverAvcMaxBlocksPerSec() { return receiverAvcMaxBlocksPerSec; }
     public void setSenderDimensions(int w, int h) {
         if (w > 0 && h > 0) {
             this.senderWidth = w;
@@ -684,6 +790,18 @@ public class ConnectionManager {
     }
     public void setRequestedBitrate(String br) {
         requestedBitrate = (br != null && !br.isEmpty()) ? br : "auto";
+    }
+    public void setRequestedCodec(String codec) {
+        requestedCodec = (codec != null && !codec.isEmpty()) ? codec : "auto";
+    }
+    public void setLocalCodecPreference(String codec) {
+        localCodecPreference = (codec != null && !codec.isEmpty()) ? codec : "auto";
+    }
+    public void setLocalCodecPreferenceProvider(CodecPreferenceProvider provider) {
+        this.localCodecPreferenceProvider = provider;
+    }
+    public void setActiveSessionCodecOverride(String codec) {
+        this.activeSessionCodecOverride = (codec != null && !codec.isEmpty()) ? sanitizeCodecKey(codec) : null;
     }
     public int getTcpPort() { return tcpPort; }
     public void setTcpPort(int port) {

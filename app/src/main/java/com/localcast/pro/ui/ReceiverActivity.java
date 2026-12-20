@@ -242,10 +242,14 @@ public class ReceiverActivity extends AppCompatActivity implements SurfaceHolder
         if (w <= 0 || h <= 0) return;
         int srcW = castManager != null ? castManager.getConnectionManager().getSenderWidth() : 0;
         int srcH = castManager != null ? castManager.getConnectionManager().getSenderHeight() : 0;
+        String codecLabel = castManager != null
+                ? com.localcast.pro.utils.CodecUtils.getCodecDisplayLabel(
+                        castManager.getConnectionManager().getNegotiatedCodec())
+                : "H.264";
         if (srcW > 0 && srcH > 0 && (srcW != w || srcH != h)) {
-            tvRecvResolution.setText(w + "×" + h + " (源" + srcW + "×" + srcH + ")");
+            tvRecvResolution.setText(codecLabel + " · " + w + "×" + h + " (源" + srcW + "×" + srcH + ")");
         } else {
-            tvRecvResolution.setText(w + "×" + h);
+            tvRecvResolution.setText(codecLabel + " · " + w + "×" + h);
         }
     }
 

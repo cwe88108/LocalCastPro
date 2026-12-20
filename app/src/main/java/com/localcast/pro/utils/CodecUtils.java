@@ -69,14 +69,14 @@ public class CodecUtils {
     }
 
     /**
-     * 检测硬件编解码器是否存在
+     * 检测硬件编解码器是否存在（排除仅限 DRM 的 .secure 编解码器）
      */
     private static boolean hasHardwareCodec(String mimeType, boolean isEncoder) {
         MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
         MediaCodecInfo[] codecInfos = codecList.getCodecInfos();
 
         for (MediaCodecInfo info : codecInfos) {
-            if (!isHardwareAccelerated(info)) continue;
+            if (!isHardwareAccelerated(info) || isSecureCodecName(info.getName())) continue;
 
             // 检查是否支持指定的MIME类型
             String[] supportedTypes = info.getSupportedTypes();
@@ -88,6 +88,30 @@ public class CodecUtils {
             }
         }
         return false;
+    }
+
+    /** 排除 DRM 专用的安全编解码器，普通投屏 Surface 无法使用。 */
+    public static boolean isSecureCodecName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".secure") || lower.contains(".secure.");
+    }
+
+    /** 判断是否为低功耗受限硬件编码器变体。 */
+    private static boolean isLowPowerCodecName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US);
+        return lower.contains(".low_power") || lower.contains(".lowpower");
+    }
+
+    /** 判断是否为 Codec2 硬件编码器（在高通等平台上通常比旧 OMX 封装更稳定且更少触发多 Slice）。 */
+    static boolean isCodec2HardwareName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US);
+        return lower.startsWith("c2.")
+                && !lower.startsWith("c2.android.")
+                && !isSecureCodecName(lower)
+                && !isLowPowerCodecName(lower);
     }
 
     /**
@@ -115,7 +139,8 @@ public class CodecUtils {
         int maxHeight = 0;
 
         for (MediaCodecInfo info : codecInfos) {
-            if (!isHardwareAccelerated(info) || !info.isEncoder()) continue;
+            if (!isHardwareAccelerated(info) || !info.isEncoder()
+                    || isSecureCodecName(info.getName())) continue;
 
             String[] supportedTypes = info.getSupportedTypes();
             for (String type : supportedTypes) {
@@ -144,7 +169,8 @@ public class CodecUtils {
         MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
         for (int fps : candidates) {
             for (MediaCodecInfo info : codecList.getCodecInfos()) {
-                if (!info.isEncoder() || !isHardwareAccelerated(info)) continue;
+                if (!info.isEncoder() || !isHardwareAccelerated(info)
+                        || isSecureCodecName(info.getName())) continue;
                 for (String type : info.getSupportedTypes()) {
                     if (!type.equalsIgnoreCase(mimeType)) continue;
                     try {
@@ -176,8 +202,10 @@ public class CodecUtils {
     public static int[] getHardwareDecoderLimits(String mimeType) {
         try {
             MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
+            int[] bestLimits = null;
             for (MediaCodecInfo info : codecList.getCodecInfos()) {
-                if (info.isEncoder() || !isHardwareAccelerated(info)) continue;
+                if (info.isEncoder() || !isHardwareAccelerated(info)
+                        || isSecureCodecName(info.getName())) continue;
                 for (String type : info.getSupportedTypes()) {
                     if (!type.equalsIgnoreCase(mimeType)) continue;
                     MediaCodecInfo.VideoCapabilities caps =
@@ -194,38 +222,76 @@ public class CodecUtils {
                             long mbsAtRef = ((refW + 15L) / 16L) * ((refH + 15L) / 16L);
                             mbRate = (int) Math.min(Integer.MAX_VALUE, Math.round(mbsAtRef * maxFpsAtRef));
                         } catch (Exception ignored) {}
-                        return new int[]{maxW, maxH, mbRate};
+                        int[] candidate = new int[]{maxW, maxH, mbRate};
+                        if (bestLimits == null || candidate[2] > bestLimits[2]
+                                || (candidate[2] == bestLimits[2]
+                                && (long) candidate[0] * candidate[1] > (long) bestLimits[0] * bestLimits[1])) {
+                            bestLimits = candidate;
+                        }
                     }
                 }
             }
+            return bestLimits;
         } catch (Exception ignored) {}
         return null;
     }
 
     /**
-     * 计算推荐码率（基于分辨率与帧率，兼顾投屏文字锐度与无线带宽余量）
+     * 计算推荐码率（兼容旧 3 参签名，默认按 AVC 曲线计算）
      */
     public static int calculateRecommendedBitrate(int width, int height, int fps) {
+        return calculateRecommendedBitrate(width, height, fps, MIME_AVC);
+    }
+
+    /**
+     * 计算推荐码率（按 HEVC / AVC 区分曲线，兼顾文字锐度、无线带宽余量与单 Slice 稳定性）
+     */
+    public static int calculateRecommendedBitrate(int width, int height, int fps, String mimeType) {
+        boolean isHevc = MIME_HEVC.equalsIgnoreCase(mimeType) || "hevc".equalsIgnoreCase(mimeType);
         int pixels = width * height;
         double baseBitrate;
-        if (pixels <= 640 * 360) {
-            baseBitrate = 1_200_000;   // 360p: 1.2Mbps
-        } else if (pixels <= 1280 * 720) {
-            baseBitrate = 3_500_000;   // 720p: 3.5Mbps
-        } else if (pixels <= 1920 * 1080) {
-            baseBitrate = 7_500_000;   // 1080p: 7.5Mbps (Baseline 单 Slice 高画质)
-        } else if (pixels <= 2560 * 1600) {
-            baseBitrate = 11_000_000;  // 1440p/2K: 11Mbps
+        if (isHevc) {
+            if (pixels <= 640 * 360) {
+                baseBitrate = 900_000;     // 360p HEVC: 0.9Mbps
+            } else if (pixels <= 1280 * 720) {
+                baseBitrate = 2_400_000;   // 720p HEVC: 2.4Mbps
+            } else if (pixels <= 1920 * 1080) {
+                baseBitrate = 4_500_000;   // 1080p HEVC: 4.5Mbps (60fps≈6.75Mbps)
+            } else if (pixels <= 2560 * 1600) {
+                baseBitrate = 7_500_000;   // 1440p/2K HEVC: 7.5Mbps (60fps≈11.25Mbps)
+            } else {
+                baseBitrate = 10_500_000;  // 4K HEVC: 10.5Mbps (60fps≈15.75Mbps)
+            }
         } else {
-            baseBitrate = 15_000_000;  // 4K: 15Mbps
+            if (pixels <= 640 * 360) {
+                baseBitrate = 1_200_000;   // 360p AVC: 1.2Mbps
+            } else if (pixels <= 1280 * 720) {
+                baseBitrate = 3_200_000;   // 720p AVC: 3.2Mbps
+            } else if (pixels <= 1920 * 1080) {
+                // 1080p AVC 适度收敛码率，避免高通 OMX 编码器在瞬间高码率下拆分多 Slice 触发电视盒子驱动异常
+                baseBitrate = 5_500_000;   // 1080p AVC: 5.5Mbps (60fps≈8.25Mbps)
+            } else if (pixels <= 2560 * 1600) {
+                baseBitrate = 9_500_000;   // 1440p/2K AVC: 9.5Mbps
+            } else {
+                baseBitrate = 14_000_000;  // 4K AVC: 14Mbps
+            }
         }
 
         double fpsFactor = 1.0 + (fps - 30) / 60.0;
         if (fps <= 30) fpsFactor = 1.0;
         int bitrate = (int) (baseBitrate * fpsFactor);
 
-        int maxBitrate = fps >= 120 ? 28_000_000 : (fps >= 60 ? 20_000_000 : 14_000_000);
+        int maxBitrate = fps >= 120 ? 22_000_000 : (fps >= 60 ? 16_000_000 : 12_000_000);
         return Math.min(bitrate, maxBitrate);
+    }
+
+    /** 将 MIME 或协议编码键转为界面展示标签（H.265 / H.264）。 */
+    public static String getCodecDisplayLabel(String codecOrMime) {
+        if (codecOrMime != null
+                && ("hevc".equalsIgnoreCase(codecOrMime) || MIME_HEVC.equalsIgnoreCase(codecOrMime))) {
+            return "H.265";
+        }
+        return "H.264";
     }
 
     /**
@@ -364,18 +430,32 @@ public class CodecUtils {
         return MediaCodecInfo.CodecProfileLevel.AVCLevel52;
     }
 
-    /** 查找首选硬件编码器名称，找不到时返回 null。 */
-    public static String findHardwareEncoderName(String mimeType) {
+    /** 查找首选硬件编码器名称（优先 Codec2 硬件编码器，排除安全与低功耗变体），找不到时返回 null。 */
+    public static String findPreferredHardwareEncoderName(String mimeType) {
         MediaCodecList codecList = new MediaCodecList(MediaCodecList.ALL_CODECS);
+        String fallbackHw = null;
         for (MediaCodecInfo info : codecList.getCodecInfos()) {
             if (!info.isEncoder() || !isHardwareAccelerated(info)) continue;
+            String name = info.getName();
+            if (isSecureCodecName(name) || isLowPowerCodecName(name)) continue;
             for (String type : info.getSupportedTypes()) {
                 if (type.equalsIgnoreCase(mimeType)) {
-                    return info.getName();
+                    if (isCodec2HardwareName(name)) {
+                        return name;
+                    }
+                    if (fallbackHw == null) {
+                        fallbackHw = name;
+                    }
+                    break;
                 }
             }
         }
-        return null;
+        return fallbackHw;
+    }
+
+    /** 查找首选硬件编码器名称，找不到时返回 null。 */
+    public static String findHardwareEncoderName(String mimeType) {
+        return findPreferredHardwareEncoderName(mimeType);
     }
 
     /**

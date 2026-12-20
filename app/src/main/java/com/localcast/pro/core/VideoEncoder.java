@@ -36,6 +36,7 @@ public class VideoEncoder {
     private final AtomicBoolean released = new AtomicBoolean(false);
 
     private String mimeType;
+    private String selectedCodecName;
     private int width;
     private int height;
     private int bitrate;
@@ -69,7 +70,18 @@ public class VideoEncoder {
      */
     public boolean configure(String mimeType, int width, int height, int bitrate, int fps,
                              boolean forceHardwareCodec, boolean disableBFrames, int iFrameIntervalSec) {
+        return configure(mimeType, width, height, bitrate, fps,
+                forceHardwareCodec, disableBFrames, iFrameIntervalSec, true);
+    }
+
+    /**
+     * 配置编码器（可控制是否允许内部静默 HEVC->AVC 回退；推荐由调用方协同接收端执行降级）
+     */
+    public boolean configure(String mimeType, int width, int height, int bitrate, int fps,
+                             boolean forceHardwareCodec, boolean disableBFrames, int iFrameIntervalSec,
+                             boolean allowInternalHevcFallback) {
         this.mimeType = mimeType;
+        this.selectedCodecName = null;
         this.width = width;
         this.height = height;
         this.bitrate = bitrate;
@@ -82,8 +94,8 @@ public class VideoEncoder {
             return true;
         }
 
-        // HEVC失败则降级AVC
-        if (CodecUtils.MIME_HEVC.equals(mimeType)) {
+        // 仅在调用方显式允许时执行内部降级，避免单边降级导致接收端解码格式失配黑屏
+        if (allowInternalHevcFallback && CodecUtils.MIME_HEVC.equals(mimeType)) {
             Logger.w(TAG, "HEVC failed, fallback to AVC");
             this.mimeType = CodecUtils.MIME_AVC;
             return tryConfigureWithFallback(CodecUtils.MIME_AVC, width, height, bitrate, fps);
@@ -111,10 +123,41 @@ public class VideoEncoder {
     }
 
     private boolean tryConfigureWithFallback(String mime, int w, int h, int br, int fps) {
+        EncoderAttempt[] attempts = buildAttemptsForMime(mime);
+        String preferredHw = forceHardwareCodec ? CodecUtils.findPreferredHardwareEncoderName(mime) : null;
+
+        if (preferredHw != null) {
+            for (EncoderAttempt attempt : attempts) {
+                if (tryConfigure(mime, preferredHw, w, h, br, fps, attempt)) {
+                    return true;
+                }
+                Logger.w(TAG, "Preferred encoder attempt failed (" + preferredHw + "): " + attempt.label);
+            }
+        }
+
+        // 若首选硬件编码器（如 Codec2）不可用或全部失败，回退系统默认编码器兜底
+        for (EncoderAttempt attempt : attempts) {
+            if (tryConfigure(mime, null, w, h, br, fps, attempt)) {
+                return true;
+            }
+            Logger.w(TAG, "Default encoder attempt failed: " + attempt.label);
+        }
+        return false;
+    }
+
+    private EncoderAttempt[] buildAttemptsForMime(String mime) {
+        if (CodecUtils.MIME_HEVC.equals(mime)) {
+            return new EncoderAttempt[] {
+                    new EncoderAttempt("hevc-full-lowlat", 0, true, true, true, true),
+                    new EncoderAttempt("hevc-qcom-safe-lowlat", 0, true, true, false, true),
+                    new EncoderAttempt("hevc-standard-capped", 0, false, false, false, true),
+                    new EncoderAttempt("hevc-standard", 0, false, false, false, false)
+            };
+        }
         int baseline = android.media.MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
         // 拆解厂商低延迟参数（部分高通 OMX 编码器仅拒绝 KEY_LOW_LATENCY/Short.MAX_VALUE 而返回 -22），
         // 确保降级时不连带丢失 Baseline 单 Slice 与输入帧率上限保护
-        EncoderAttempt[] attempts = new EncoderAttempt[] {
+        return new EncoderAttempt[] {
                 new EncoderAttempt("baseline-full-lowlat", baseline, true, true, true, true),
                 new EncoderAttempt("baseline-qcom-safe-lowlat", baseline, true, true, false, true),
                 new EncoderAttempt("baseline-standard-capped", baseline, false, false, false, true),
@@ -122,29 +165,30 @@ public class VideoEncoder {
                 new EncoderAttempt("auto-qcom-safe-lowlat", 0, true, true, false, true),
                 new EncoderAttempt("auto-standard", 0, false, false, false, false)
         };
-        for (EncoderAttempt attempt : attempts) {
-            if (tryConfigure(mime, w, h, br, fps, attempt)) {
-                return true;
-            }
-            Logger.w(TAG, "Encoder attempt failed: " + attempt.label);
-        }
-        return false;
     }
 
-    private boolean tryConfigure(String mime, int w, int h, int br, int fps, EncoderAttempt attempt) {
+    private boolean tryConfigure(String mime, String explicitCodecName,
+                                 int w, int h, int br, int fps, EncoderAttempt attempt) {
         released.set(false);
         try {
-            // 优先使用系统默认最高优先级编码器，避免盲选到低功耗变体；仅在需要时回退显式硬件编码器
-            encoder = MediaCodec.createEncoderByType(mime);
-            if (forceHardwareCodec && encoder != null
-                    && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
-                    && !encoder.getCodecInfo().isHardwareAccelerated()) {
-                String hwName = CodecUtils.findHardwareEncoderName(mime);
-                if (hwName != null) {
-                    encoder.release();
-                    encoder = MediaCodec.createByCodecName(hwName);
+            if (explicitCodecName != null) {
+                encoder = MediaCodec.createByCodecName(explicitCodecName);
+            } else {
+                encoder = MediaCodec.createEncoderByType(mime);
+                if (forceHardwareCodec && encoder != null
+                        && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q
+                        && !encoder.getCodecInfo().isHardwareAccelerated()) {
+                    String hwName = CodecUtils.findHardwareEncoderName(mime);
+                    if (hwName != null) {
+                        encoder.release();
+                        encoder = MediaCodec.createByCodecName(hwName);
+                    }
                 }
             }
+            if (encoder == null) {
+                return false;
+            }
+            selectedCodecName = encoder.getName();
             MediaFormat format = CodecUtils.createVideoEncoderFormat(
                     mime, w, h, br, fps, disableBFrames, iFrameIntervalSec,
                     attempt.setOperatingRate, attempt.avcProfile, 1,
@@ -172,10 +216,12 @@ public class VideoEncoder {
             }
 
             configured.set(true);
-            Logger.i(TAG, "Encoder configured [" + attempt.label + "]: " + mime + " " + w + "x" + h + "@" + fps + "fps " + (br/1_000_000) + "Mbps");
+            Logger.i(TAG, "Encoder configured [" + attempt.label + "] (" + selectedCodecName + "): "
+                    + mime + " " + w + "x" + h + "@" + fps + "fps " + (br / 1000) + "kbps");
             return true;
         } catch (Exception e) {
-            Logger.e(TAG, "Failed to configure encoder [" + attempt.label + "]: " + mime, e);
+            Logger.e(TAG, "Failed to configure encoder [" + attempt.label + "] ("
+                    + (explicitCodecName != null ? explicitCodecName : "default") + "): " + mime, e);
             releaseEncoder();
             configured.set(false);
             return false;
@@ -231,6 +277,8 @@ public class VideoEncoder {
 
     public Surface getInputSurface() { return inputSurface; }
     public boolean isRunning() { return running.get(); }
+    public String getMimeType() { return mimeType; }
+    public String getSelectedCodecName() { return selectedCodecName; }
 
     public void adjustBitrate(int newBitrate) {
         if (encoder != null && running.get()) {

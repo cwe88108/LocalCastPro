@@ -83,6 +83,7 @@ public class SenderManager {
     private int iFrameIntervalSec = 1;
     private volatile byte[] latestVideoConfig;
     private volatile long lastKeyFrameRequestMs = 0L;
+    private volatile long lastCodecFallbackMs = 0L;
 
     private OnSenderStateListener stateListener;
 
@@ -247,10 +248,30 @@ public class SenderManager {
                 && virtualDisplay != null && videoEncoder != null && videoEncoder.isRunning();
     }
 
+    public String getActiveCodecKey() {
+        return CodecUtils.MIME_HEVC.equals(codecMime) ? "hevc" : "avc";
+    }
+
     /** Resume sending through the new socket without consuming the projection token again. */
     public void onTransportReconnected() {
         StreamTransport transport = connectionManager.getStreamTransport();
         if (transport == null || !isCaptureActive()) return;
+        String activeCodec = getActiveCodecKey();
+        boolean codecMismatch = !activeCodec.equalsIgnoreCase(connectionManager.getNegotiatedCodec());
+        boolean sizeMismatch = encodeWidth != connectionManager.getNegotiatedWidth()
+                || encodeHeight != connectionManager.getNegotiatedHeight();
+        if (codecMismatch || sizeMismatch) {
+            Logger.w(TAG, "Reconnected handshake mismatch (active=" + activeCodec + " "
+                    + encodeWidth + "x" + encodeHeight + ", negotiated="
+                    + connectionManager.getNegotiatedCodec() + " "
+                    + connectionManager.getNegotiatedWidth() + "x"
+                    + connectionManager.getNegotiatedHeight() + "), syncing receiver");
+            connectionManager.setNegotiatedCodec(activeCodec);
+            connectionManager.setNegotiatedDimensions(encodeWidth, encodeHeight);
+            transport.clearPendingVideoFrames();
+            sendVideoReconfigureControl(transport, encodeWidth, encodeHeight,
+                    lastSourceWidth, lastSourceHeight, codecFlagForMime(codecMime));
+        }
         byte[] config = latestVideoConfig;
         if (config != null) {
             transport.sendFrame(StreamTransport.TYPE_VIDEO, System.nanoTime(),
@@ -422,9 +443,9 @@ public class SenderManager {
         int[] targetSize = ConnectionManager.calculateNegotiatedSize(
                 real.x, real.y, recvW, recvH,
                 connectionManager.getRequestedResolution(),
-                connectionManager.getReceiverMaxWidth(),
-                connectionManager.getReceiverMaxHeight(),
-                connectionManager.getReceiverMaxBlocksPerSec(),
+                getActiveReceiverMaxWidth(),
+                getActiveReceiverMaxHeight(),
+                getActiveReceiverMaxBlocksPerSec(),
                 encodeFps);
         int newW = CodecUtils.alignToEven(targetSize[0]);
         int newH = CodecUtils.alignToEven(targetSize[1]);
@@ -434,11 +455,11 @@ public class SenderManager {
 
         int newBitrate = ConnectionManager.resolveBitratePreference(
                 connectionManager.getRequestedBitrate(),
-                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps));
+                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps, codecMime));
         Logger.i(TAG, "Source orientation changed: " + real.x + "x" + real.y
                 + " -> resizing capture " + encodeWidth + "x" + encodeHeight
                 + " -> " + newW + "x" + newH);
-        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y);
+        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y, StreamTransport.RECONFIGURE_CODEC_KEEP);
     }
 
     public void requestKeyFrame() {
@@ -465,6 +486,34 @@ public class SenderManager {
         Logger.w(TAG, "Keyframe recovery dispatched (CSD + IDR)");
     }
 
+    /** 响应接收端发来的 HEVC 解码异常回退请求：同步切换发送端为 H.264(AVC) 并重算匹配参数。 */
+    public void onRemoteFallbackToAvcRequested() {
+        long now = System.currentTimeMillis();
+        if (now - lastCodecFallbackMs < 1500L) return;
+        lastCodecFallbackMs = now;
+        if (!running.get() || senderHandler == null) return;
+        senderHandler.post(() -> {
+            if (!running.get() || virtualDisplay == null) return;
+            if (CodecUtils.MIME_AVC.equals(codecMime)) {
+                onRemoteKeyFrameRequested();
+                return;
+            }
+            Logger.w(TAG, "Receiver requested codec fallback: HEVC -> AVC");
+            codecMime = CodecUtils.MIME_AVC;
+            connectionManager.setNegotiatedCodec("avc");
+            Point real = DisplayUtils.getPhysicalScreenSize(context);
+            int srcW = real.x > 0 ? real.x : (lastSourceWidth > 0 ? lastSourceWidth : encodeWidth);
+            int srcH = real.y > 0 ? real.y : (lastSourceHeight > 0 ? lastSourceHeight : encodeHeight);
+            int[] avcSize = computeAvcFallbackSize(srcW, srcH);
+            int newW = CodecUtils.alignToEven(avcSize[0]);
+            int newH = CodecUtils.alignToEven(avcSize[1]);
+            int newBitrate = ConnectionManager.resolveBitratePreference(
+                    connectionManager.getRequestedBitrate(),
+                    CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps, CodecUtils.MIME_AVC));
+            reconfigureCaptureSize(newW, newH, newBitrate, srcW, srcH, StreamTransport.RECONFIGURE_CODEC_AVC);
+        });
+    }
+
     // ==================== 编码参数 ====================
 
     private void prepareEncodingParams() {
@@ -485,7 +534,7 @@ public class SenderManager {
 
         encodeBitrate = connectionManager.getNegotiatedBitrate() > 0
                 ? connectionManager.getNegotiatedBitrate()
-                : CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, 60);
+                : CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, 60, codecMime);
 
         encodeFps = connectionManager.getNegotiatedFps() > 0
                 ? connectionManager.getNegotiatedFps() : 60;
@@ -500,8 +549,9 @@ public class SenderManager {
                     + "fps; falling back from " + encodeFps + "fps");
             encodeFps = sourceFps;
             connectionManager.setNegotiatedFps(sourceFps);
-            encodeBitrate = CodecUtils.calculateRecommendedBitrate(
-                    encodeWidth, encodeHeight, sourceFps);
+            encodeBitrate = ConnectionManager.resolveBitratePreference(
+                    connectionManager.getRequestedBitrate(),
+                    CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, sourceFps, codecMime));
             notifyError("系统屏幕采集当前仅支持 " + sourceFps + " fps，已自动降级");
         }
 
@@ -512,7 +562,9 @@ public class SenderManager {
                     + encodeWidth + "x" + encodeHeight + "; falling back to " + supportedFps + "fps");
             encodeFps = supportedFps;
             connectionManager.setNegotiatedFps(supportedFps);
-            encodeBitrate = CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, supportedFps);
+            encodeBitrate = ConnectionManager.resolveBitratePreference(
+                    connectionManager.getRequestedBitrate(),
+                    CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, supportedFps, codecMime));
             notifyError("设备不支持所选帧率，已自动降至 " + supportedFps + " fps");
         }
 
@@ -545,12 +597,7 @@ public class SenderManager {
     // ==================== 视频编码 ====================
 
     private void setupVideoEncoder() {
-        videoEncoder = new VideoEncoder();
-        videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
-        videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
-
-        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
-                forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
+        if (!configureVideoEncoderWithSyncFallback()) {
             notifyError("视频编码器配置失败");
             connectionManager.onTransportFailure("视频编码器配置失败");
             return;
@@ -575,16 +622,19 @@ public class SenderManager {
                 virtualDisplay.setSurface(null);
                 videoEncoder.release();
                 videoEncoder = null;
+                StreamTransport transport = connectionManager.getStreamTransport();
+                if (transport != null) {
+                    transport.clearPendingVideoFrames();
+                }
                 encodeFps = captureFps;
-                encodeBitrate = CodecUtils.calculateRecommendedBitrate(
-                        encodeWidth, encodeHeight, captureFps);
+                encodeBitrate = ConnectionManager.resolveBitratePreference(
+                        connectionManager.getRequestedBitrate(),
+                        CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, captureFps, codecMime));
                 connectionManager.setNegotiatedFps(captureFps);
                 notifyError("系统屏幕采集实际限制为 " + captureFps + " fps，已自动降级");
-                videoEncoder = new VideoEncoder();
-                videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
-                videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
-                if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight,
-                        encodeBitrate, encodeFps, forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
+                int prevW = encodeWidth;
+                int prevH = encodeHeight;
+                if (!configureVideoEncoderWithSyncFallback()) {
                     throw new IllegalStateException("降级后编码器配置失败");
                 }
                 videoEncoder.start();
@@ -593,6 +643,10 @@ public class SenderManager {
                     throw new IllegalStateException("降级后编码器 Surface 为空");
                 }
                 latestVideoConfig = null;
+                if (encodeWidth != prevW || encodeHeight != prevH) {
+                    virtualDisplay.resize(encodeWidth, encodeHeight,
+                            computeVirtualDisplayDpi(lastSourceWidth, encodeWidth));
+                }
                 virtualDisplay.setSurface(replacementSurface);
             }
         } catch (Exception e) {
@@ -603,6 +657,115 @@ public class SenderManager {
                 virtualDisplay = null;
             }
         }
+    }
+
+    /**
+     * 配置编码器并在 HEVC 不可用时执行双向协同降级至 AVC：
+     * 1. 按接收端 AVC 硬解上限重算分辨率与码率；
+     * 2. 清空异步发送队列并先发 COMMAND_VIDEO_RECONFIGURE(AVC) 同步接收端重建解码器；
+     * 3. 再以 AVC 配置编码器，彻底杜绝单边降级导致的连接后黑屏。
+     */
+    private boolean configureVideoEncoderWithSyncFallback() {
+        videoEncoder = new VideoEncoder();
+        videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
+        videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
+
+        if (videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
+                forceHardwareCodec, disableBFrames, iFrameIntervalSec, false)) {
+            return true;
+        }
+
+        videoEncoder.release();
+        videoEncoder = null;
+
+        if (!CodecUtils.MIME_HEVC.equals(codecMime)) {
+            return false;
+        }
+
+        Logger.w(TAG, "HEVC encoder configure failed, executing synchronized fallback to AVC");
+        codecMime = CodecUtils.MIME_AVC;
+        connectionManager.setNegotiatedCodec("avc");
+
+        int srcW = lastSourceWidth > 0 ? lastSourceWidth : encodeWidth;
+        int srcH = lastSourceHeight > 0 ? lastSourceHeight : encodeHeight;
+        int[] avcSize = computeAvcFallbackSize(srcW, srcH);
+        encodeWidth = CodecUtils.alignToEven(avcSize[0]);
+        encodeHeight = CodecUtils.alignToEven(avcSize[1]);
+        encodeBitrate = ConnectionManager.resolveBitratePreference(
+                connectionManager.getRequestedBitrate(),
+                CodecUtils.calculateRecommendedBitrate(encodeWidth, encodeHeight, encodeFps, CodecUtils.MIME_AVC));
+        connectionManager.setNegotiatedDimensions(encodeWidth, encodeHeight);
+        latestVideoConfig = null;
+
+        StreamTransport transport = connectionManager.getStreamTransport();
+        if (transport != null && transport.isRunning()) {
+            transport.clearPendingVideoFrames();
+            sendVideoReconfigureControl(transport, encodeWidth, encodeHeight,
+                    srcW, srcH, StreamTransport.RECONFIGURE_CODEC_AVC);
+        }
+
+        videoEncoder = new VideoEncoder();
+        videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
+        videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
+        if (videoEncoder.configure(CodecUtils.MIME_AVC, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
+                forceHardwareCodec, disableBFrames, iFrameIntervalSec, false)) {
+            return true;
+        }
+        videoEncoder.release();
+        videoEncoder = null;
+        return false;
+    }
+
+    private int[] computeAvcFallbackSize(int srcW, int srcH) {
+        DeviceInfo tv = connectionManager.getRemoteDevice();
+        int recvW = tv != null && tv.getScreenWidth() > 0 ? tv.getScreenWidth() : 1920;
+        int recvH = tv != null && tv.getScreenHeight() > 0 ? tv.getScreenHeight() : 1080;
+        return ConnectionManager.calculateNegotiatedSize(
+                srcW, srcH, recvW, recvH,
+                connectionManager.getRequestedResolution(),
+                connectionManager.getReceiverAvcMaxWidth(),
+                connectionManager.getReceiverAvcMaxHeight(),
+                connectionManager.getReceiverAvcMaxBlocksPerSec(),
+                encodeFps);
+    }
+
+    private int getActiveReceiverMaxWidth() {
+        return CodecUtils.MIME_AVC.equals(codecMime)
+                ? connectionManager.getReceiverAvcMaxWidth()
+                : connectionManager.getReceiverMaxWidth();
+    }
+
+    private int getActiveReceiverMaxHeight() {
+        return CodecUtils.MIME_AVC.equals(codecMime)
+                ? connectionManager.getReceiverAvcMaxHeight()
+                : connectionManager.getReceiverMaxHeight();
+    }
+
+    private int getActiveReceiverMaxBlocksPerSec() {
+        return CodecUtils.MIME_AVC.equals(codecMime)
+                ? connectionManager.getReceiverAvcMaxBlocksPerSec()
+                : connectionManager.getReceiverMaxBlocksPerSec();
+    }
+
+    private static byte codecFlagForMime(String mime) {
+        return CodecUtils.MIME_HEVC.equals(mime)
+                ? StreamTransport.RECONFIGURE_CODEC_HEVC
+                : StreamTransport.RECONFIGURE_CODEC_AVC;
+    }
+
+    private static void sendVideoReconfigureControl(StreamTransport transport, int width, int height,
+                                                    int srcW, int srcH, byte codecFlag) {
+        if (transport == null || !transport.isRunning()) return;
+        ByteBuffer payload = ByteBuffer.allocate(18);
+        payload.put(StreamTransport.COMMAND_VIDEO_RECONFIGURE);
+        payload.putInt(width);
+        payload.putInt(height);
+        payload.putInt(srcW > 0 ? srcW : width);
+        payload.putInt(srcH > 0 ? srcH : height);
+        payload.put(codecFlag);
+        byte[] bytes = payload.array();
+        transport.sendFrame(StreamTransport.TYPE_CONTROL, System.nanoTime(),
+                StreamTransport.FLAG_NONE, bytes, bytes.length);
     }
 
     private int getVirtualDisplayFps() {
@@ -788,14 +951,15 @@ public class SenderManager {
 
         int newBitrate = ConnectionManager.resolveBitratePreference(
                 connectionManager.getRequestedBitrate(),
-                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps));
+                CodecUtils.calculateRecommendedBitrate(newW, newH, encodeFps, codecMime));
         Logger.i(TAG, "Recreating capture: " + encodeWidth + "x" + encodeHeight
                 + " -> " + newW + "x" + newH + " fullscreen=" + fullscreenCapture);
         Point real = DisplayUtils.getPhysicalScreenSize(context);
-        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y);
+        reconfigureCaptureSize(newW, newH, newBitrate, real.x, real.y, StreamTransport.RECONFIGURE_CODEC_KEEP);
     }
 
-    private void reconfigureCaptureSize(int newW, int newH, int newBitrate, int sourceW, int sourceH) {
+    private void reconfigureCaptureSize(int newW, int newH, int newBitrate, int sourceW, int sourceH,
+                                        byte codecFlag) {
         if (virtualDisplay == null) {
             notifyError("分辨率切换失败：屏幕采集已结束");
             return;
@@ -815,30 +979,21 @@ public class SenderManager {
         encodeWidth = newW;
         encodeHeight = newH;
         encodeBitrate = newBitrate;
+        latestVideoConfig = null;
         if (sourceW > 0 && sourceH > 0) {
             connectionManager.setSenderDimensions(sourceW, sourceH);
         }
         connectionManager.setNegotiatedDimensions(encodeWidth, encodeHeight);
 
-        // 先通知接收端重建匹配新分辨率的解码器，再发送新 CSD 与关键帧
+        // 先清空旧格式/旧分辨率待发视频帧，再发控制帧通知接收端重建匹配的新解码器
         StreamTransport transport = connectionManager.getStreamTransport();
         if (transport != null && transport.isRunning()) {
-            ByteBuffer payload = ByteBuffer.allocate(17);
-            payload.put((byte) 3);
-            payload.putInt(encodeWidth);
-            payload.putInt(encodeHeight);
-            payload.putInt(sourceW > 0 ? sourceW : encodeWidth);
-            payload.putInt(sourceH > 0 ? sourceH : encodeHeight);
-            byte[] bytes = payload.array();
-            transport.sendFrame(StreamTransport.TYPE_CONTROL, System.nanoTime(),
-                    StreamTransport.FLAG_NONE, bytes, bytes.length);
+            transport.clearPendingVideoFrames();
+            sendVideoReconfigureControl(transport, encodeWidth, encodeHeight,
+                    sourceW, sourceH, codecFlag);
         }
 
-        videoEncoder = new VideoEncoder();
-        videoEncoder.setOnEncodedDataListener(this::onVideoEncoded);
-        videoEncoder.setOnErrorListener(e -> notifyError("视频编码错误: " + e.getMessage()));
-        if (!videoEncoder.configure(codecMime, encodeWidth, encodeHeight, encodeBitrate, encodeFps,
-                forceHardwareCodec, disableBFrames, iFrameIntervalSec)) {
+        if (!configureVideoEncoderWithSyncFallback()) {
             notifyError("切换分辨率时编码器配置失败");
             return;
         }
@@ -855,7 +1010,8 @@ public class SenderManager {
             virtualDisplay.setSurface(inputSurface);
             latestVideoConfig = null;
             videoEncoder.requestKeyFrame();
-            Logger.i(TAG, "VirtualDisplay resized: " + encodeWidth + "x" + encodeHeight);
+            Logger.i(TAG, "VirtualDisplay resized: " + encodeWidth + "x" + encodeHeight
+                    + " (" + getActiveCodecKey() + ")");
         } catch (Exception e) {
             Logger.e(TAG, "VirtualDisplay resize failed", e);
             notifyError("切换分辨率失败: " + e.getMessage());

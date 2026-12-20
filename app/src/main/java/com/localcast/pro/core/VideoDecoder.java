@@ -38,11 +38,13 @@ public class VideoDecoder {
 
     private final Object inputLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean inputBlocked = new AtomicBoolean(false);
     private final AtomicBoolean configured = new AtomicBoolean(false);
     private final AtomicBoolean released = new AtomicBoolean(false);
     private final AtomicBoolean recoveryDispatched = new AtomicBoolean(false);
     private final AtomicInteger inputsSinceLastOutput = new AtomicInteger(0);
     private volatile long firstUnrenderedInputMs = 0L;
+    private int softFlushAttempts = 0;
     private long lastLocalPtsUs = 0;
     private boolean awaitingKeyFrame = false;
 
@@ -87,25 +89,19 @@ public class VideoDecoder {
         if (tryConfigure(mimeType, surface, width, height, csd, csdLength, false)) {
             return true;
         }
-
-        // HEVC失败则降级到AVC
-        if (CodecUtils.MIME_HEVC.equals(mimeType)) {
-            Logger.w(TAG, "HEVC decoder failed, fallback to AVC");
-            this.mimeType = CodecUtils.MIME_AVC;
-            if (tryConfigure(CodecUtils.MIME_AVC, surface, width, height, csd, csdLength, true)) {
-                return true;
-            }
-            return tryConfigure(CodecUtils.MIME_AVC, surface, width, height, csd, csdLength, false);
-        }
+        // 不再在解码器内部无协商静默将 HEVC 降级为 AVC（避免把 HEVC CSD 喂给 AVC 解码器并导致收发失配黑屏）；
+        // 由 ReceiverManager 统一协调反向控制帧通知发送端切回 AVC 后再重建解码器。
         return false;
     }
 
     private boolean tryConfigure(String mime, Surface surface, int width, int height,
                                  byte[] csd, int csdLength, boolean lowLatency) {
         released.set(false);
+        inputBlocked.set(false);
         recoveryDispatched.set(false);
         inputsSinceLastOutput.set(0);
         firstUnrenderedInputMs = 0L;
+        softFlushAttempts = 0;
         awaitingKeyFrame = false;
         try {
             decoder = MediaCodec.createDecoderByType(mime);
@@ -172,11 +168,11 @@ public class VideoDecoder {
      * 若极端阻塞超时，则等待下一关键帧同步恢复，防止 frame_num 断层导致解码器画面卡死）。
      */
     public void queueInput(byte[] data, int size, long pts, boolean isKeyFrame, boolean isConfig) {
-        if (!running.get() || data == null || size <= 0) return;
+        if (!running.get() || inputBlocked.get() || data == null || size <= 0) return;
 
         synchronized (inputLock) {
             MediaCodec codec = this.decoder;
-            if (!running.get() || codec == null) return;
+            if (!running.get() || inputBlocked.get() || codec == null) return;
 
             if (awaitingKeyFrame) {
                 if (!isConfig && !isKeyFrame) {
@@ -241,14 +237,44 @@ public class VideoDecoder {
         }
     }
 
+    /** 立即阻断后续输入提交，防止恢复/重建窗口内并发喂帧撞上驱动内部复位。 */
+    public void blockInput() {
+        inputBlocked.set(true);
+    }
+
+    public boolean isInputBlocked() {
+        return inputBlocked.get();
+    }
+
     public void stop() {
+        releaseSafely(0L);
+    }
+
+    public void release() {
+        releaseSafely(0L);
+        configured.set(false);
+    }
+
+    /**
+     * 安全释放解码器：先阻断输入并停止渲染循环，可选等待短暂冷却时间让芯片驱动完成内部状态复位
+     * （如 Amlogic AML_STATE_FLUSHING-RESCHG / fb_token_clean），再执行 stop()/release()。
+     */
+    public void releaseSafely(long cooldownBeforeStopMs) {
+        inputBlocked.set(true);
         running.set(false);
         Thread t = drainThread;
         drainThread = null;
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
             try {
-                t.join(300);
+                t.join(350);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (cooldownBeforeStopMs > 0L) {
+            try {
+                Thread.sleep(cooldownBeforeStopMs);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
@@ -256,12 +282,10 @@ public class VideoDecoder {
         synchronized (inputLock) {
             releaseDecoderInternal();
         }
-    }
-
-    public void release() {
-        stop();
         configured.set(false);
     }
+
+    public String getMimeType() { return mimeType; }
 
     public int getVideoWidth() { return videoWidth; }
     public int getVideoHeight() { return videoHeight; }
@@ -352,8 +376,37 @@ public class VideoDecoder {
     }
 
     private void triggerHardRecovery(String reason) {
+        // 第一时间阻断 StreamReadThread 继续向故障驱动喂帧，避免并发撞上内核 reset 窗口
+        inputBlocked.set(true);
         if (running.get() && recoveryDispatched.compareAndSet(false, true) && recoveryListener != null) {
             recoveryListener.onDecoderRecoveryNeeded(true, reason);
+        }
+    }
+
+    /**
+     * 在 DrainThread 内部串行执行软 flush 自愈（零多线程 MediaCodec 竞态，不销毁驱动 fb_token），
+     * 成功后通知上层请求发送端立即补发 CSD + IDR 关键帧。
+     */
+    private boolean trySoftFlushInDrainLoop(MediaCodec codec) {
+        inputBlocked.set(true);
+        synchronized (inputLock) {
+            if (!running.get() || this.decoder != codec) {
+                return false;
+            }
+            try {
+                codec.flush();
+                inputsSinceLastOutput.set(0);
+                firstUnrenderedInputMs = 0L;
+                awaitingKeyFrame = true;
+                softFlushAttempts++;
+                inputBlocked.set(false);
+                Logger.w(TAG, "Soft flush recovery executed (attempt #" + softFlushAttempts
+                        + "), requesting remote CSD + IDR");
+                return true;
+            } catch (Exception e) {
+                Logger.e(TAG, "Soft flush recovery failed, escalating to hard reset", e);
+                return false;
+            }
         }
     }
 
@@ -377,6 +430,12 @@ public class VideoDecoder {
                             && SystemClock.uptimeMillis() - startWait >= STALL_TIMEOUT_MS) {
                         Logger.e(TAG, "Decoder stalled: " + inputsSinceLastOutput.get()
                                 + " inputs with 0 output for >" + STALL_TIMEOUT_MS + "ms");
+                        if (softFlushAttempts < 1 && trySoftFlushInDrainLoop(codec)) {
+                            if (recoveryListener != null) {
+                                recoveryListener.onDecoderRecoveryNeeded(false, "Decoder stalled soft flush");
+                            }
+                            continue;
+                        }
                         triggerHardRecovery("Decoder output stalled");
                         break;
                     }
@@ -415,6 +474,7 @@ public class VideoDecoder {
                 codec.releaseOutputBuffer(latestIndex, true);
                 inputsSinceLastOutput.set(0);
                 firstUnrenderedInputMs = 0L;
+                softFlushAttempts = 0;
             } catch (Exception e) {
                 if (running.get()) {
                     String errorMsg = "Drain loop error: " + (e.getMessage() != null ? e.getMessage() : "unknown");

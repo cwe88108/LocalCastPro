@@ -1,5 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 视频编码格式选项 -->
+    <string-array name="video_codec_entries">
+        <item>自动（优先 H.265，不支持自动回退 H.264）</item>
+        <item>优先 H.265 / HEVC（低码率、避开旧 H.264 驱动）</item>
+        <item>强制 H.264 / AVC（传统兼容模式）</item>
+    </string-array>
+    <string-array name="video_codec_values">
+        <item>auto</item>
+        <item>hevc</item>
+        <item>avc</item>
+    </string-array>
+
     <!-- 分辨率选项 -->
     <string-array name="resolution_entries">
         <item>自动（高清匹配）</item>

@@ -39,6 +39,15 @@ public class SettingsActivity extends AppCompatActivity {
             setPreferencesFromResource(R.xml.preferences, rootKey);
 
             // 视频设置
+            ListPreference codecPref = findPreference("video_codec");
+            if (codecPref != null) {
+                codecPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                    preference.setSummary(getVideoCodecSummary((String) newValue));
+                    return true;
+                });
+                codecPref.setSummary(getVideoCodecSummary(codecPref.getValue()));
+            }
+
             ListPreference resolutionPref = findPreference("resolution");
             if (resolutionPref != null) {
                 resolutionPref.setOnPreferenceChangeListener((preference, newValue) -> {
@@ -192,6 +201,16 @@ public class SettingsActivity extends AppCompatActivity {
         private String getIFrameSummary(String value) {
             String sec = (value == null || value.trim().isEmpty()) ? "1" : value.trim();
             return sec + " 秒";
+        }
+
+        private String getVideoCodecSummary(String value) {
+            if (value == null) return "自动（优先 H.265，不支持自动回退 H.264）";
+            switch (value) {
+                case "hevc": return "优先 H.265 / HEVC（低码率、避开老旧 H.264 驱动异常）";
+                case "avc": return "强制 H.264 / AVC（传统兼容模式，收发端均可锁定）";
+                case "auto":
+                default: return "自动（优先 H.265，不支持或对端锁定时自动回退 H.264）";
+            }
         }
 
         private String getResolutionSummary(String value) {

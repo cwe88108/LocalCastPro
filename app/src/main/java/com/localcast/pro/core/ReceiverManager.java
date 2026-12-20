@@ -269,6 +269,9 @@ public class ReceiverManager {
         final AudioDecoder aDec = audioDecoder;
         videoDecoder = null;
         audioDecoder = null;
+        if (vDec != null) {
+            vDec.blockInput();
+        }
 
         if (vDec != null || aDec != null) {
             new Thread(() -> {
@@ -301,6 +304,9 @@ public class ReceiverManager {
         final AudioDecoder aDec = audioDecoder;
         videoDecoder = null;
         audioDecoder = null;
+        if (vDec != null) {
+            vDec.blockInput();
+        }
 
         new Thread(() -> {
             try {
@@ -409,7 +415,10 @@ public class ReceiverManager {
             return;
         }
 
-        // 喂数据给解码器
+        // 喂数据给解码器（若已进入阻断/复位冷却窗口则直接跳过，避免并发触发驱动缺陷）
+        if (currentDecoder.isInputBlocked()) {
+            return;
+        }
         currentDecoder.queueInput(data, length, timestamp, isKeyFrame, isConfig);
 
         // 更新统计（按 1 秒窗口刷新，不再等满 60 帧）
@@ -454,14 +463,15 @@ public class ReceiverManager {
                 setDisplayMode(DISPLAY_MODE_FIT);
                 Logger.i(TAG, "Remote fullscreen exit -> fit mode");
                 break;
-            case StreamTransport.COMMAND_VIDEO_RECONFIGURE: // video_reconfigure: 发送端横竖屏切换或分辨率重置
+            case StreamTransport.COMMAND_VIDEO_RECONFIGURE: // video_reconfigure: 发送端横竖屏切换、分辨率重置或编码降级同步
                 if (length >= 17) {
                     java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(data, 1, 16);
                     int newW = bb.getInt();
                     int newH = bb.getInt();
                     int srcW = bb.getInt();
                     int srcH = bb.getInt();
-                    handleRemoteVideoReconfigure(newW, newH, srcW, srcH);
+                    byte codecFlag = length >= 18 ? data[17] : StreamTransport.RECONFIGURE_CODEC_KEEP;
+                    handleRemoteVideoReconfigure(newW, newH, srcW, srcH, codecFlag);
                 }
                 break;
             default:
@@ -470,9 +480,16 @@ public class ReceiverManager {
         }
     }
 
-    private synchronized void handleRemoteVideoReconfigure(int newW, int newH, int srcW, int srcH) {
+    private synchronized void handleRemoteVideoReconfigure(int newW, int newH, int srcW, int srcH,
+                                                           byte codecFlag) {
         if (newW <= 0 || newH <= 0) return;
-        Logger.i(TAG, "Remote video reconfigure -> " + newW + "x" + newH + " (src=" + srcW + "x" + srcH + ")");
+        if (codecFlag == StreamTransport.RECONFIGURE_CODEC_AVC) {
+            connectionManager.setNegotiatedCodec("avc");
+        } else if (codecFlag == StreamTransport.RECONFIGURE_CODEC_HEVC) {
+            connectionManager.setNegotiatedCodec("hevc");
+        }
+        Logger.i(TAG, "Remote video reconfigure -> " + connectionManager.getNegotiatedCodec()
+                + " " + newW + "x" + newH + " (src=" + srcW + "x" + srcH + ")");
         if (srcW > 0 && srcH > 0) {
             connectionManager.setSenderDimensions(srcW, srcH);
         }
@@ -486,7 +503,8 @@ public class ReceiverManager {
         recoveringVideoDecoder.set(false);
         if (oldDecoder != null) {
             try {
-                oldDecoder.release();
+                oldDecoder.blockInput();
+                oldDecoder.releaseSafely(80L);
             } catch (Exception e) {
                 Logger.e(TAG, "Error releasing old decoder during reconfigure", e);
             }
@@ -553,6 +571,23 @@ public class ReceiverManager {
             int csdLen = pendingVideoConfig != null ? pendingVideoConfigLength
                     : (csdToUse != null ? csdToUse.length : 0);
             if (!createdDecoder.configure(codecMime, decoderSurface, width, height, csdToUse, csdLen)) {
+                if (CodecUtils.MIME_HEVC.equals(codecMime)) {
+                    Logger.w(TAG, "HEVC decoder configure failed, requesting remote fallback to AVC");
+                    videoDecoder = null;
+                    pendingVideoConfig = null;
+                    pendingVideoConfigLength = 0;
+                    lastVideoConfig = null;
+                    connectionManager.setNegotiatedCodec("avc");
+                    sendFallbackToAvcCommand();
+                    // 立即用 AVC 初始化本地解码器（不带旧 HEVC CSD），静待发送端下发 AVC 配置帧与关键帧
+                    if (createdDecoder.configure(CodecUtils.MIME_AVC, decoderSurface, width, height, null, 0)) {
+                        videoDecoder = createdDecoder;
+                        createdDecoder.start();
+                        Logger.i(TAG, "Fallback AVC decoder started, awaiting sender AVC stream");
+                        return;
+                    }
+                }
+                videoDecoder = null;
                 notifyError("视频解码器配置失败: " + codecMime + " " + width + "x" + height);
                 return;
             }
@@ -586,9 +621,21 @@ public class ReceiverManager {
         }
     }
 
+    /** 接收端 HEVC 硬解异常时，通知发送端同步回退到 H.264(AVC) 防止单边降级黑屏。 */
+    private void sendFallbackToAvcCommand() {
+        StreamTransport transport = connectionManager.getStreamTransport();
+        if (transport != null && transport.isRunning()) {
+            byte[] cmd = new byte[] { StreamTransport.COMMAND_CODEC_FALLBACK_AVC };
+            transport.sendFrame(StreamTransport.TYPE_CONTROL, System.nanoTime(),
+                    StreamTransport.FLAG_NONE, cmd, 1);
+            Logger.w(TAG, "Sent COMMAND_CODEC_FALLBACK_AVC to sender");
+        }
+    }
+
     /** 在独立线程重建卡死或异常分辨率的硬件视频解码器，防止死锁于 DrainThread 并自愈恢复画面。 */
     private void scheduleVideoDecoderRecovery(VideoDecoder failedDecoder, String reason) {
         if (!running.get() || !decodersStarted || failedDecoder == null) return;
+        failedDecoder.blockInput();
         long now = System.currentTimeMillis();
         if (now - lastDecoderRecoveryMs < 1500L) return;
         if (!recoveringVideoDecoder.compareAndSet(false, true)) return;
@@ -610,7 +657,8 @@ public class ReceiverManager {
         Logger.w(TAG, "Recovering video decoder (" + reason + ")");
         this.videoDecoder = null;
         try {
-            failedDecoder.release();
+            // 先阻断输入并冷却 150ms，避开 Amlogic 驱动 AML_STATE_FLUSHING-RESCHG 复位窗口的 fb_token 竞态
+            failedDecoder.releaseSafely(150L);
         } catch (Exception e) {
             Logger.e(TAG, "Error releasing failed decoder during recovery", e);
         }

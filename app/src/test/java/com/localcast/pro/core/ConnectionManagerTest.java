@@ -2,6 +2,8 @@ package com.localcast.pro.core;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -112,5 +114,46 @@ public class ConnectionManagerTest {
                 com.localcast.pro.utils.CodecUtils.selectAvcLevel(3840, 2160, 30));
         assertEquals(android.media.MediaCodecInfo.CodecProfileLevel.AVCLevel52,
                 com.localcast.pro.utils.CodecUtils.selectAvcLevel(3840, 2160, 60));
+    }
+
+    @Test
+    public void negotiatesHevcWhenBothPeersSupportProtocolV2AndHardware() {
+        assertEquals("hevc", ConnectionManager.resolveNegotiatedCodec(
+                ConnectionManager.PROTOCOL_VERSION, "hevc,avc", "auto", "auto", true));
+        assertEquals("hevc", ConnectionManager.resolveNegotiatedCodec(
+                ConnectionManager.PROTOCOL_VERSION, "hevc,avc", "hevc", "auto", true));
+    }
+
+    @Test
+    public void fallsBackToAvcForLegacyProtocolOrEitherSideConstraint() {
+        // 旧版协议 v1 发送端没有双向降级同步，必须保守回落 AVC
+        assertEquals("avc", ConnectionManager.resolveNegotiatedCodec(
+                1, "hevc,avc", "auto", "auto", true));
+        // 发送端或接收端任一端锁定 avc
+        assertEquals("avc", ConnectionManager.resolveNegotiatedCodec(
+                2, "hevc,avc", "avc", "auto", true));
+        assertEquals("avc", ConnectionManager.resolveNegotiatedCodec(
+                2, "hevc,avc", "auto", "avc", true));
+        // 发送端或接收端硬件不支持 HEVC
+        assertEquals("avc", ConnectionManager.resolveNegotiatedCodec(
+                2, "avc", "auto", "auto", true));
+        assertEquals("avc", ConnectionManager.resolveNegotiatedCodec(
+                2, "hevc,avc", "auto", "auto", false));
+    }
+
+    @Test
+    public void calculatesDistinctHevcAvcBitratesAndFiltersSecureCodecs() {
+        int avc1080p60 = com.localcast.pro.utils.CodecUtils.calculateRecommendedBitrate(
+                1920, 1080, 60, com.localcast.pro.utils.CodecUtils.MIME_AVC);
+        int hevc1080p60 = com.localcast.pro.utils.CodecUtils.calculateRecommendedBitrate(
+                1920, 1080, 60, com.localcast.pro.utils.CodecUtils.MIME_HEVC);
+        assertTrue(hevc1080p60 < avc1080p60);
+        assertTrue(avc1080p60 <= 9_000_000);
+
+        assertTrue(com.localcast.pro.utils.CodecUtils.isSecureCodecName("OMX.amlogic.hevc.decoder.awesome.secure"));
+        assertTrue(com.localcast.pro.utils.CodecUtils.isSecureCodecName("c2.qti.hevc.decoder.secure"));
+        assertFalse(com.localcast.pro.utils.CodecUtils.isSecureCodecName("OMX.amlogic.hevc.decoder.awesome2"));
+        assertEquals("H.265", com.localcast.pro.utils.CodecUtils.getCodecDisplayLabel("hevc"));
+        assertEquals("H.264", com.localcast.pro.utils.CodecUtils.getCodecDisplayLabel("avc"));
     }
 }

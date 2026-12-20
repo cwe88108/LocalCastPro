@@ -69,8 +69,7 @@ public class CastManager {
         localDevice.setIpAddress(NetworkUtils.getLocalIpAddress());
         localDevice.setDeviceType(DeviceInfo.isTvDevice(context)
                 ? DeviceInfo.TYPE_TV : DeviceInfo.TYPE_PHONE);
-        // This value is informational for discovery only. Session negotiation
-        // deliberately uses AVC until bidirectional codec renegotiation exists.
+        // 设备发现信息展示用；实际握手发送端严格按 isHevcEncoderSupported() 上报
         localDevice.setHevcSupported(
                 com.localcast.pro.utils.CodecUtils.isHevcEncoderSupported()
                         || com.localcast.pro.utils.CodecUtils.isHevcDecoderSupported());
@@ -88,6 +87,7 @@ public class CastManager {
         connectionManager = new ConnectionManager();
         connectionManager.init(localDevice);
         connectionManager.setTcpPort(configuredPort);
+        connectionManager.setLocalCodecPreferenceProvider(this::readConfiguredVideoCodec);
 
         Logger.i(TAG, "CastManager initialized: " + localDevice.getDeviceName() +
                 " @ " + localDevice.getIpAddress());
@@ -110,6 +110,13 @@ public class CastManager {
             if (port >= 1024 && port <= 65535) return port;
         } catch (NumberFormatException ignored) {}
         return ConnectionManager.TCP_PORT;
+    }
+
+    private String readConfiguredVideoCodec() {
+        if (context == null) return "auto";
+        String value = androidx.preference.PreferenceManager
+                .getDefaultSharedPreferences(context).getString("video_codec", "auto");
+        return (value != null && !value.isEmpty()) ? value : "auto";
     }
 
     // ==================== 发送端 ====================
@@ -141,6 +148,8 @@ public class CastManager {
         }
         connectionManager.setRequestedResolution(prefs.getString("resolution", "auto"));
         connectionManager.setRequestedBitrate(prefs.getString("bitrate", "auto"));
+        connectionManager.setRequestedCodec(prefs.getString("video_codec", "auto"));
+        connectionManager.setActiveSessionCodecOverride(null);
         int port = (targetPort >= 1024 && targetPort <= 65535) ? targetPort : readConfiguredTcpPort();
         connectionManager.setTcpPort(port);
         localDevice.setTcpPort(readConfiguredTcpPort());
@@ -192,11 +201,16 @@ public class CastManager {
                     transport.setOnFrameReceivedListener((type, timestamp, flags, data, length) -> {
                         if (type == StreamTransport.TYPE_HEARTBEAT) {
                             connectionManager.handleHeartbeatFrame(timestamp, flags);
-                        } else if (type == StreamTransport.TYPE_CONTROL && data != null && length >= 1
-                                && data[0] == StreamTransport.COMMAND_REQUEST_KEYFRAME) {
+                        } else if (type == StreamTransport.TYPE_CONTROL && data != null && length >= 1) {
                             connectionManager.updateHeartbeat();
-                            if (senderManager != null) {
-                                senderManager.onRemoteKeyFrameRequested();
+                            if (data[0] == StreamTransport.COMMAND_REQUEST_KEYFRAME) {
+                                if (senderManager != null) {
+                                    senderManager.onRemoteKeyFrameRequested();
+                                }
+                            } else if (data[0] == StreamTransport.COMMAND_CODEC_FALLBACK_AVC) {
+                                if (senderManager != null) {
+                                    senderManager.onRemoteFallbackToAvcRequested();
+                                }
                             }
                         } else {
                             connectionManager.updateHeartbeat();
@@ -290,6 +304,8 @@ public class CastManager {
         }
 
         if (senderManager == null || !senderManager.isCaptureActive()) return false;
+        // 断线自动重连复用已有采集编码器时，锁定当前活跃编码格式避免握手结果与编码器失配
+        connectionManager.setActiveSessionCodecOverride(senderManager.getActiveCodecKey());
         reconnecting.set(true);
         final int attempt = ++reconnectAttempts;
         final String targetIp = senderTargetIp;
@@ -461,6 +477,7 @@ public class CastManager {
         }
 
         // 断开连接（不触发回调，避免循环）
+        connectionManager.setActiveSessionCodecOverride(null);
         try { connectionManager.disconnectSilently(); } catch (Exception e) { Logger.e(TAG, "Disconnect error", e); }
 
         currentMode = CastMode.IDLE;

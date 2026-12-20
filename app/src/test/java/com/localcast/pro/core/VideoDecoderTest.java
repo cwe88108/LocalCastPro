@@ -21,4 +21,12 @@ public class VideoDecoderTest {
         assertFalse(VideoDecoder.isAnomalousOutputSize(864, 1920, 1920, 864));
         assertFalse(VideoDecoder.isAnomalousOutputSize(1280, 720, 1920, 1080));
     }
+
+    @Test
+    public void blocksInputImmediatelyWhenMarkedBlocked() {
+        VideoDecoder decoder = new VideoDecoder();
+        assertFalse(decoder.isInputBlocked());
+        decoder.blockInput();
+        assertTrue(decoder.isInputBlocked());
+    }
 }

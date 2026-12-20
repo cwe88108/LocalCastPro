@@ -197,4 +197,44 @@ public class StreamTransportTest {
             }
         }
     }
+
+    @Test
+    public void clearPendingVideoFramesKeepsControlAndSubsequentFramesIntact() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            int port = server.getLocalPort();
+            CountDownLatch controlLatch = new CountDownLatch(1);
+            AtomicReference<byte[]> gotControl = new AtomicReference<>();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    StreamTransport rx = new StreamTransport();
+                    rx.attach(client);
+                    rx.setOnFrameReceivedListener((type, timestamp, flags, data, length) -> {
+                        if (type == StreamTransport.TYPE_CONTROL) {
+                            byte[] copy = new byte[length];
+                            System.arraycopy(data, 0, copy, 0, length);
+                            gotControl.set(copy);
+                            controlLatch.countDown();
+                            rx.close();
+                        }
+                    });
+                    rx.startReading();
+                    controlLatch.await(3, TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            });
+            serverThread.start();
+
+            try (Socket txSocket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                StreamTransport tx = new StreamTransport();
+                tx.attach(txSocket);
+                tx.clearPendingVideoFrames();
+                byte[] cmd = new byte[]{StreamTransport.COMMAND_CODEC_FALLBACK_AVC};
+                assertTrue(tx.sendFrame(StreamTransport.TYPE_CONTROL, 1L,
+                        StreamTransport.FLAG_NONE, cmd, cmd.length));
+                assertTrue(controlLatch.await(3, TimeUnit.SECONDS));
+                assertArrayEquals(cmd, gotControl.get());
+                tx.close();
+            }
+        }
+    }
 }
